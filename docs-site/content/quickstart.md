@@ -9,7 +9,7 @@ You need Git, Python 3 and Docker with Compose v2. The repository is public. No 
 ~~~sh
 git clone https://github.com/MN-company/whatsapp-copilot.git
 cd whatsapp-copilot
-git checkout v11.0.0
+git checkout v11.0.1
 python3 scripts/setup.py install
 ~~~
 

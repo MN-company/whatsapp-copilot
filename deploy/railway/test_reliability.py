@@ -217,7 +217,7 @@ class DashboardSessionReliability(unittest.TestCase):
         origin="https://console.example"
         key="fixture-"+"C"*40
         app=Starlette(routes=[Route("/operator",endpoint,methods=["POST","OPTIONS"])])
-        with tempfile.TemporaryDirectory() as root, patch.dict("os.environ",{"DASHBOARD_ACCESS_TOKEN":key,"STATE_DIR":root}):
+        with tempfile.TemporaryDirectory() as root, patch.dict("os.environ",{"DASHBOARD_ACCESS_TOKEN":key,"STATE_DIR":root}), patch("service.operator_api.ALLOWED_ORIGINS",frozenset({origin})):
             with TestClient(app,base_url=origin) as client:
                 headers={"Origin":origin}
                 def post(action,extra={}):

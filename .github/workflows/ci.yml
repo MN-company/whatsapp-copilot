@@ -25,6 +25,24 @@ jobs:
           test ! -f DEPLOYMENT.json
           test ! -d site
           if git grep -I -n -E 'https://[^ /"<>]+\.up\.railway\.app' -- ':!docs-site/test.mjs' ':!.github/workflows/ci.yml'; then exit 1; fi
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: node docs-site/build.mjs
+      - working-directory: docs-site
+        run: npm install --no-save --package-lock=false playwright@1.58.2
+      - working-directory: docs-site
+        run: npx playwright install --with-deps chromium
+      - run: node docs-site/browser-test.mjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: frontend-qa
+          path: docs-site/qa-screens/
   backend:
     runs-on: ubuntu-latest
     timeout-minutes: 30

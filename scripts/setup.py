@@ -45,7 +45,7 @@ def doctor():
         opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
         with opener.open(BASE+"/healthz",timeout=3) as res:result["service"]=json.load(res).get("status","unknown")
         token=values[KEYS[0]]
-        rpc(token,"initialize",{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"copilot-setup","version":"11.0.0"}})
+        rpc(token,"initialize",{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"copilot-setup","version":"11.0.1"}})
         catalog=rpc(token,"tools/list").get("tools",[])
         result.update(mcp_authenticated=True,catalog_count=len(catalog))
         reply=rpc(token,"tools/call",{"name":"connection_status","arguments":{}})

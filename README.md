@@ -9,7 +9,7 @@ Self-hosted, unofficial linked-device MCP backend for your own WhatsApp account.
 Requires Git, Python 3 and Docker Compose v2. No cloud account is needed for local installation.
 
 ```sh
-git clone --branch v11.0.0 https://github.com/MN-company/whatsapp-copilot.git
+git clone --branch v11.0.1 https://github.com/MN-company/whatsapp-copilot.git
 cd whatsapp-copilot
 python3 scripts/setup.py install
 python3 scripts/setup.py pair

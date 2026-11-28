@@ -5,7 +5,7 @@ WhatsApp Copilot è un'integrazione non ufficiale per collegare il proprio Whats
 ~~~sh
 git clone https://github.com/MN-company/whatsapp-copilot.git
 cd whatsapp-copilot
-git checkout v11.0.0
+git checkout v11.0.1
 python3 scripts/setup.py install
 python3 scripts/setup.py pair
 python3 scripts/setup.py doctor
