@@ -19,3 +19,6 @@ if(input&&mode){const rows=[...document.querySelectorAll('[data-tool]')];functio
 input.addEventListener('input',filter);mode.addEventListener('change',filter);document.querySelector('#tool-clear').addEventListener('click',()=>{input.value='';mode.value='all';filter();input.focus();});
 function openTarget(){const id=location.hash.slice(1);const row=document.getElementById(id);if(row&&row.matches('.tool-row')){input.value='';mode.value='all';filter();row.open=true;row.scrollIntoView({block:'start'});}}
 addEventListener('hashchange',openTarget);openTarget();}
+
+const docsNav=document.querySelector('.docs-disclosure');
+if(docsNav){const wide=matchMedia('(min-width:801px)');const sync=()=>{docsNav.open=wide.matches;};sync();wide.addEventListener('change',sync);}

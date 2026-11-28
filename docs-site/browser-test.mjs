@@ -30,7 +30,7 @@ try{
   await page.locator('#tool-clear').click();assert.equal(await page.locator('.tool-row:visible').count(),94);
   await page.goto(url+'/docs/tools/#tool-start_call');assert.equal(await page.locator('#tool-start_call').getAttribute('open'),'');
   assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),'tools overflow '+w);
-  await page.goto(url+'/docs/quickstart/');assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),'docs overflow '+w);await page.screenshot({path:path.join(screens,'docs-'+w+'.png'),fullPage:true});
+  await page.goto(url+'/docs/quickstart/');assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),'docs overflow '+w);if(w<=800){assert.equal(await page.locator('.docs-disclosure').getAttribute('open'),null);await page.getByText('Browse documentation',{exact:true}).click();assert.ok(await page.getByRole('link',{name:'Cloud deployment',exact:true}).isVisible());await page.getByText('Browse documentation',{exact:true}).click();}else{assert.equal(await page.locator('.docs-disclosure').getAttribute('open'),'');}await page.screenshot({path:path.join(screens,'docs-'+w+'.png'),fullPage:true});
   assert.deepEqual(errors,[]);await page.close();
  }
  const nojs=await browser.newContext({javaScriptEnabled:false,viewport:{width:390,height:844}});const page=await nojs.newPage();await page.goto(url);assert.ok(await page.locator('#install-commands').isVisible());assert.ok(await page.locator('#agent-prompt').isVisible());assert.equal(await page.locator('.route-result:visible').count(),4);await nojs.close();

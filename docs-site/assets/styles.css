@@ -2,3 +2,6 @@
 
 /* Static content is available without controls when JavaScript is unavailable. */
 html:not(.js) .route-tabs,html:not(.js) .install-tabs,html:not(.js) .copy,html:not(.js) .tool-controls{display:none}
+
+.docs-disclosure>summary{display:none}
+@media(max-width:800px){.docs-nav{padding-bottom:10px}.docs-title{display:none}.docs-disclosure>summary{display:flex;align-items:center;justify-content:space-between;cursor:pointer;font-size:14px;font-weight:720;min-height:44px;list-style:none;padding:0 3px;color:var(--blue)}.docs-disclosure>summary::-webkit-details-marker{display:none}.docs-disclosure>summary::after{content:"+";font:20px var(--mono)}.docs-disclosure[open]>summary::after{content:"−"}.docs-disclosure[open]>nav{padding-top:12px}.docs-disclosure[open]>.all-text{margin-bottom:10px}}
