@@ -135,7 +135,7 @@ class Boundaries(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(result["proposed_actions"][0]["requires_owner_authorization"])
 
     async def test_google_consent_scope_and_freebusy(self):
-        with tempfile.TemporaryDirectory() as root,patch.dict(os.environ,{"GOOGLE_OAUTH_CLIENT_ID":"fixture-id","GOOGLE_OAUTH_CLIENT_SECRET":"fixture-secret"}):
+        with tempfile.TemporaryDirectory() as root,patch.dict(os.environ,{"GOOGLE_OAUTH_CLIENT_ID":"fixture-id","GOOGLE_OAUTH_CLIENT_SECRET":"fixture-secret","GOOGLE_OAUTH_REDIRECT_URI":"https://copilot.example/oauth/google/callback"}):
             self.assertFalse(google.status(root)["connected"])
             result=google.begin(root)
             q=parse_qs(urlparse(result["authorization_url"]).query)

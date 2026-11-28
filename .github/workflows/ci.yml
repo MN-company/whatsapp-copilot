@@ -24,7 +24,7 @@ jobs:
         run: |
           test ! -f DEPLOYMENT.json
           test ! -d site
-          if git grep -I -n -E 'whatsapp-chatgpt-private|whatsapp-bridge-staging-25a412a7|whatsapp-copilot-console-mnbrain' -- ':!docs-site/test.mjs'; then exit 1; fi
+          if git grep -I -n -E 'https://[^ /"<>]+\.up\.railway\.app' -- ':!docs-site/test.mjs' ':!.github/workflows/ci.yml'; then exit 1; fi
   backend:
     runs-on: ubuntu-latest
     timeout-minutes: 30
