@@ -1,0 +1,23 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+.env.*
+!.env.example
+**/store/
+data/
+*.db
+*.db-*
+*.log
+site/dist/
+site/.git/
+*.tar.gz
+
+# Local persistent-storage symlinks must never be committed.
+/data
+**/store
+
+private/
+*.tar.gz
+
+/deploy/bin/tunnel-client-amd64

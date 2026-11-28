@@ -1,0 +1,16 @@
+.git
+**/.git
+**/.venv
+**/__pycache__
+**/store
+**/node_modules
+data
+state
+backups
+private
+.env
+.env.*
+*.zip
+*.tar*
+site
+graphify-out

@@ -1,0 +1,19 @@
+# V11 single-service installation. Never delete the volume during upgrades.
+services:
+  copilot:
+    build: .
+    ports:
+      - "127.0.0.1:8090:8090"
+    env_file: .env
+    environment:
+      PORT: "8090"
+      TZ: Europe/Rome
+      COPILOT_ESSENTIAL: "1"
+      COPILOT_MEDIA_FIXTURES: "0"
+      REQUIRE_EXISTING_SESSION: "true"
+    volumes:
+      - copilot-data:/data
+    restart: unless-stopped
+    stop_grace_period: 30s
+volumes:
+  copilot-data:

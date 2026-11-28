@@ -1,0 +1,1 @@
+Static docs: no credentials, private API calls, analytics, dependencies or runtime functions. Run `node build.mjs && node test.mjs`. Deploy `dist` via Vercel. All Markdown source is in `content/`. `catalog.json` must be generated from the isolated reference backend, not a live account.

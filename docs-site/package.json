@@ -1,0 +1,10 @@
+{
+  "name": "whatsapp-copilot-docs",
+  "private": true,
+  "version": "11.0.0",
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node build.mjs && node test.mjs"
+  }
+}

@@ -1,0 +1,3 @@
+# Design review
+
+Direction: developer tooling landing page and documentation. Applied the public Taste Skill source, https://github.com/Leonxlnx/taste-skill/blob/main/skills/taste-skill/SKILL.md. Audit: removed numbered cards, decorative counters and forced hero line breaks; one accent and one radius scale; real interactive tool schemas rather than a simulated account; plain English. Responsive grid collapses below 760px. No external fonts, analytics or fake testimonials. The public skill was read and applied manually; browser checks are independent of its own scripts.
