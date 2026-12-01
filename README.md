@@ -1,33 +1,49 @@
-# WhatsApp Copilot
+<div align="center">
 
-[Documentation](https://whatsapp-copilot-docs.vercel.app/) · [Quickstart](https://whatsapp-copilot-docs.vercel.app/docs/quickstart/) · [Install with an AI agent](https://whatsapp-copilot-docs.vercel.app/docs/agents/)
+<img src="https://wacopilot-v13.vercel.app/brand.svg" alt="WaCopilot brand — The Conversation Layer" width="100%">
 
-Self-hosted, unofficial linked-device MCP backend for your own WhatsApp account. The V11 reference configuration exposes 94 MCP tools (58 compact) for contextual messaging, media, memory, controlled actions and optional Gemini Live calls with read-only calendar availability.
+# WaCopilot · The Conversation Layer
 
-## Quickstart
+**Your conversations. Your context. Your rules.**
 
-Requires Git, Python 3 and Docker Compose v2. No cloud account is needed for local installation.
+[Website](https://wacopilot-v13.vercel.app) · [Documentation](https://whatsapp-copilot-docs.vercel.app) · [Install with an AI agent](https://whatsapp-copilot-docs.vercel.app/docs/agent-install/) · [Tool reference](https://whatsapp-copilot-docs.vercel.app/docs/tools/)
 
-```sh
-git clone --branch v11.0.1 https://github.com/MN-company/whatsapp-copilot.git
+MIT · Rust · Self-hosted · Adaptive MCP
+
+</div>
+
+WaCopilot is a self-hosted personal AI assistant for WhatsApp. It connects a linked device to an AI agent with persistent context, memory, voice calls, scoped automation, multimedia understanding and iCloud Calendar.
+
+**V13 release candidate:** use the [Rust distribution on release/v13](https://github.com/MN-company/whatsapp-copilot/tree/release/v13). This default branch retains the historical V11 source until the V13 release gate is complete; the commands below deliberately clone the Rust branch. Automated tests are not a substitute for real-account voice, delivery and automation qualification. No proprietary subscription; hosting and AI usage may incur costs.
+
+## Get started
+
+Requirements: Git, Docker with Compose, OpenSSL and an account you control.
+
+~~~sh
+git clone --branch release/v13 https://github.com/MN-company/whatsapp-copilot.git
 cd whatsapp-copilot
-python3 scripts/setup.py install
-python3 scripts/setup.py pair
-python3 scripts/setup.py doctor
-```
+sh scripts/setup.sh
+~~~
 
-Only the owner scans the QR. The installer stores separate random tokens privately in .env. Local MCP listens on loopback; protect remote access with an authenticated tunnel. No auto-sends or purchases. Optional Gemini and iCloud credentials must be configured privately.
+Review the installer first. Open http://127.0.0.1:8092/ and enter your locally stored operator token. Pair your own WhatsApp linked device. Connect a compatible HTTP MCP client to /mcp with the separate MCP bearer token. Outbound actions and AI automation are off by default.
 
-## Documentation
+[Detailed installation](https://whatsapp-copilot-docs.vercel.app/docs/install/) · [Agent-ready Markdown](https://whatsapp-copilot-docs.vercel.app/llms.txt) · [Full context](https://whatsapp-copilot-docs.vercel.app/llms-full.txt)
 
-[Quickstart](docs-site/content/quickstart.md), [Cloud](docs-site/content/cloud.md), [MCP](docs-site/content/mcp.md), [Voice & calendars](docs-site/content/voice-calendar.md), [Security](docs-site/content/security.md), [Operations](docs-site/content/operations.md), [Agent installation](docs-site/content/agents.md), [Release notes](docs-site/content/release.md).
+## Built around five capabilities
 
-Machine-readable resources: [llms.txt](https://whatsapp-copilot-docs.vercel.app/llms.txt), [install.json](https://whatsapp-copilot-docs.vercel.app/install.json), [tools.json](https://whatsapp-copilot-docs.vercel.app/tools.json), [SKILL.md](https://whatsapp-copilot-docs.vercel.app/skills/install-whatsapp-copilot/SKILL.md).
+| Capability | What it does |
+|---|---|
+| Understand | Conversations, voice notes, images, documents and verified contact identities |
+| Remember | SOUL, owner-only USER preferences, source-backed memory, Gemini Embedding 2 and BM25 |
+| Communicate | Contextual drafts, approved replies, stickers and real-time voice support |
+| Organize | iCloud availability, approved booking workflows and reminders |
+| Control | Recipient-specific grants, pause, idempotency, scoped actions and encrypted backup |
 
-## Build and contribute
+One Rust process, one persistent WhatsApp session, SQLite. Adaptive MCP exposes 23 tools directly and provides discovery for 86 native capabilities; /mcp/full preserves 94 compatibility contracts. Read plans support bounded parallel operations. Optional Gemini features use the configured provider and can send scoped data to it.
 
-Run `docker build -t copilot-v11 .` for offline regression tests. `node docs-site/build.mjs && node docs-site/test.mjs` builds and verifies the static documentation. Never use live accounts in CI.
+## Privacy and support
 
-## License and limitations
+WaCopilot is not affiliated with Meta. It uses an unofficial linked-device implementation, which can break or result in account restrictions. Never expose session files, QR codes, provider credentials or the operator interface publicly. Enable automation only for authorized contacts. See [security](https://whatsapp-copilot-docs.vercel.app/docs/security/) and [operations](https://whatsapp-copilot-docs.vercel.app/docs/operations/).
 
-MIT for project code; see LICENSE. Vendor notices are retained under vendor/. Voice is experimental, relies on a separately fetched upstream component and may be affected by provider changes. The project is not affiliated with WhatsApp or Meta. No guarantee of history completeness, delivery, or account availability. Read SECURITY.md before deployment.
+The code is MIT licensed. No private account data or personal deployment credentials are distributed.
