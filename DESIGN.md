@@ -1,0 +1,3 @@
+# Design
+## The Conversation Layer
+A technical editorial identity: warm ivory paper, midnight ink and electric chartreuse as a single signal accent. Large serif headlines, restrained sans body, monospace only for commands and data. A continuous message-to-context-to-action flow is the signature graphic, drawn with exact vector geometry and interactive scenario tabs. Illustrative content is clearly labeled. Landing is expressive, documentation is quieter with sticky navigation and readable code. Mobile collapses into a natural single column. No gradients, glass, generic card grids, invented metrics or decorative icons. The actual existing WaCopilot name remains. References: Linear (hierarchy/product proof), Raycast (focused craft), Resend (developer onboarding). 

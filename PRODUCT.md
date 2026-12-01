@@ -1,0 +1,2 @@
+# Product
+WaCopilot is a self-hosted personal AI communications assistant, not a WhatsApp client replacement. Audience: technically curious people and developers with an account they control, plus AI coding agents installing for them. The website persuades through concrete architecture and a clear install path. Docs serve readers performing a task. Truth: Rust V13 candidate, no proprietary subscription, optional provider/hosting costs, external actions explicitly scoped, unofficial linked-device integration. No fake live UI, testimonials, benchmark or stability promises.

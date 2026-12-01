@@ -1,11 +1,1 @@
-import fs from 'node:fs';
-import assert from 'node:assert/strict';
-const root=new URL('./dist/',import.meta.url);
-const read=p=>fs.readFileSync(new URL(p,root),'utf8');
-const catalog=JSON.parse(read('tools.json'));
-assert.equal(catalog.tools.length,94);
-assert.equal(new Set(catalog.tools.map(x=>x.name)).size,94);
-for(const p of ['index.html','docs/overview/index.html','docs/operations/index.html','docs/security/index.html','docs/agents/index.html','docs/soul/index.html','docs/tools/index.html','llms.txt','llms-full.txt','styles.css'])assert.ok(read(p).length>20,p);
-assert.ok(read('llms-full.txt').includes('SOUL'));
-assert.ok(!read('llms-full.txt').includes('python3 scripts/setup.py'));
-console.log('V13 docs: contracts and canonical pages verified');
+import fs from 'node:fs';import assert from 'node:assert/strict';const root=new URL('./dist/',import.meta.url),read=p=>fs.readFileSync(new URL(p,root),'utf8');const full=JSON.parse(read('tools.json')),adaptive=JSON.parse(read('adaptive-tools.json'));assert.equal(full.tools.length,94);assert.equal(adaptive.tools.length,23);assert.equal(new Set(full.tools.map(x=>x.name)).size,94);assert.equal(new Set(adaptive.tools.map(x=>x.name)).size,23);for(const p of ['index.html','docs/overview/index.html','docs/install/index.html','docs/agent-install/index.html','docs/operations/index.html','docs/security/index.html','docs/tools/index.html','llms.txt','llms-full.txt','styles.css','site.js','brand.svg','icon.svg','robots.txt','sitemap.xml','mcp.example.json'])assert.ok(read(p).length>20,p);assert.ok(read('llms.txt').includes('https://whatsapp-copilot-docs.vercel.app/docs/install.md'));assert.ok(read('llms-full.txt').includes('sh scripts/setup.sh'));for(const p of ['index.html','docs/install/index.html','docs/agent-install/index.html','docs/tools/index.html']){const html=read(p);for(const m of html.matchAll(/(?:href|src)="(\/[^"]*)"/g)){let f=m[1].split('#')[0];if(!f)continue;if(f.endsWith('/'))f+='index.html';assert.ok(fs.existsSync(new URL('.'+f,root)),p+' missing '+f)}}console.log('V13 website and agent resources validated');
