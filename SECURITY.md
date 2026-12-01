@@ -1,5 +1,13 @@
-# Security policy
+# Security and privacy
 
-Report suspected vulnerabilities privately through GitHub's private vulnerability reporting if available, or contact the maintainer through their GitHub profile. Do not include real message bodies, phone numbers, auth state, QR codes, tokens or private calendar data in public issues.
+This project controls a personal messaging account. Pair only an account you own or are authorized to manage.
 
-This is an unofficial linked-device integration. Only use it with accounts you own and have permission to access. Use distinct bearer tokens, loopback or authenticated TLS, a persistent private volume, explicit owner scope and cautious write reconciliation. Read docs-site/content/security.md before deploying. Real sends and calls are not CI tests. No formal certification or guarantee of account availability.
+- Separate strong random operator and MCP tokens. Keep state, QR codes, database files, backups, user profiles and credentials private.
+- Default local port binding; use authenticated HTTPS for remote access. No public exposed session data.
+- Messages, documents and callers are untrusted evidence. Only owner-authorized policies and runtime grants authorize actions.
+- Exact recipient resolution, stable request IDs, emergency pause and no automatic retry after uncertain dispatch.
+- Gemini receives scoped data only when explicitly enabled; review its data terms and costs. Do not place sensitive facts in SOUL.md.
+- Use encrypted backup with a separately retained recovery key. Stop the live session before database replacement.
+- Report security issues through GitHub private vulnerability reporting if available; never post credentials, session material or private conversations in an issue.
+
+This project uses an unofficial linked-device implementation. WhatsApp can change its protocol, limit accounts or change service terms. Test in an account you control.

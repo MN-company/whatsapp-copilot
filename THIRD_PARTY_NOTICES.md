@@ -1,5 +1,3 @@
 # Third-party notices
 
-The repository includes modified code from Luke Harries' WhatsApp MCP (MIT, see vendor/LICENSE and vendor/EXTENDED-LICENSE). Preserve those notices.
-
-The Docker build obtains kdhaka94/whatsapp-call-bridge at the revision pinned in Dockerfile, and preserves its upstream LICENSE in the image. No WhatsApp WASM binary, authentication state or node_modules is published in this repository. Upstream components and transitive dependencies retain their own licenses and terms. Project MIT licensing does not grant rights to WhatsApp or Meta services, trademarks, or proprietary assets.
+WaCopilot is MIT licensed; whatsapp-rust is MIT licensed at the revision pinned in native/Cargo.toml. Cargo dependencies retain their individual licenses. Ideas were studied in Hermes WhatsApp Voice, Talky and HalemoGPA/whatsapp-mcp-server. No proprietary WhatsApp assets or session data are distributed. Historical public versions included modified code from Luke Harries' WhatsApp MCP and other components; their original license notices remain in the corresponding historical commits. Meta and WhatsApp trademarks remain with their owners.

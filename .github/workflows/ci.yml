@@ -1,58 +1,46 @@
-name: Public release verification
+name: V13 qualification
 on:
   push:
-    branches: [main]
+    branches: [main, 'release/**']
   pull_request:
   workflow_dispatch:
 permissions:
   contents: read
-concurrency:
-  group: public-ci-${{ github.ref }}
-  cancel-in-progress: true
 jobs:
+  native:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.100.0 --profile minimal
+      - run: cargo +1.100.0 check --manifest-path native/Cargo.toml --all-targets
+      - run: cargo +1.100.0 test --manifest-path native/Cargo.toml
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: docker build -f native/Dockerfile -t wacopilot:qualification .
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Scan tracked source and existing public history (redacted)
+        run: docker run --rm -v "$PWD:/repo:ro" ghcr.io/gitleaks/gitleaks:v8.24.2 git /repo --redact --no-banner --log-opts=--all
   docs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - run: python3 -m py_compile scripts/setup.py scripts/export_catalog_v11.py
-      - run: |
-          python3 scripts/setup.py init
-          python3 scripts/setup.py init
-          docker compose -f compose.selfhost.yaml --env-file .env config --quiet
-          rm .env
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
       - run: node docs-site/build.mjs && node docs-site/test.mjs
-      - name: Check release for private deployment material
-        run: |
-          test ! -f DEPLOYMENT.json
-          test ! -d site
-          if git grep -I -n -E 'https://[^ /"<>]+\.up\.railway\.app' -- ':!docs-site/test.mjs' ':!.github/workflows/ci.yml'; then exit 1; fi
-  browser:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - run: node docs-site/build.mjs
-      - working-directory: docs-site
-        run: npm install --no-save --package-lock=false playwright@1.58.2
-      - working-directory: docs-site
-        run: npx playwright install --with-deps chromium
-      - run: node docs-site/browser-test.mjs
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: frontend-qa
-          path: docs-site/qa-screens/
-  backend:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - run: docker build --progress=plain -t copilot-v11 .
-      - run: docker run --rm --entrypoint python copilot-v11 -m pip check
-      - run: docker run --rm --network none -v "$PWD/scripts/export_catalog_v11.py:/app/export_catalog.py:ro" --entrypoint python copilot-v11 /app/export_catalog.py

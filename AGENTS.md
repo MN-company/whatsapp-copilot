@@ -1,8 +1,7 @@
-# WhatsApp Copilot — agent instructions
+# Developer and agent guide
 
-Read docs-site/content/quickstart.md, security.md, mcp.md and operations.md before changing infrastructure.
-Build docs with node docs-site/build.mjs; test with node docs-site/test.mjs.
-The backend runs one Docker container (Go bridge + Python MCP + optional Node voice). Never start a second WhatsApp session against the same volume. Never commit or print tokens, QR codes, database files, media, calendar contents or auth state.
-For local self-hosting: python3 scripts/setup.py install; owner pairs interactively; python3 scripts/setup.py doctor. Never automate the QR scan or move credentials to a remote model. No paid provisioning without explicit owner approval.
-MCP defaults to explicit owner-authorized writes. Use tools/list as the source of truth; resolve recipient ambiguity; stable request IDs for supported writes; never retry unknown outcomes. Read-only read_plan is bounded. Gemini receives only scoped facts and availability, never write credentials.
-Run Docker build for the complete offline regression suite. No real messages, calls, bookings or destructive tests in CI. Keep source changes separate from the owner's runtime and preserve rollback.
+Rust is the only supported runtime. Start with README.md and docs/OPERATIONS.md.
+Keep one linked-device session. Treat SOUL.md as behavior and USER.md as owner-only context, never authorization. Runtime policy is mandatory.
+Preserve existing data and API compatibility. Use Adaptive MCP for daily operations; legacy full mode is optional. Do not add peripheral features without clear product value.
+Run cargo check --all-targets and cargo test in native/, and build native/Dockerfile. Tests must use fixtures, never real contacts, messages, calls or calendar bookings.
+Never commit secrets, databases, local profiles, QR codes, media or private deployment information. Do not claim production readiness, complete history or verified delivery without evidence.

@@ -1,0 +1,18 @@
+services:
+  wacopilot:
+    build:
+      context: .
+      dockerfile: native/Dockerfile
+    env_file: .env
+    environment:
+      V12_STATE_DIR: /data/v12
+      V12_PORT: "8092"
+      V12_REMOTE_INGRESS: "1"
+    ports:
+      - "127.0.0.1:8092:8092"
+    volumes:
+      - wacopilot-state:/data/v12
+    restart: unless-stopped
+    stop_grace_period: 30s
+volumes:
+  wacopilot-state:

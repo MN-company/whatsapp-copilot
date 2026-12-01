@@ -1,7 +1,6 @@
 {
-  "name": "whatsapp-copilot-docs",
+  "name": "wacopilot-docs",
   "private": true,
-  "version": "11.0.1",
   "type": "module",
   "scripts": {
     "build": "node build.mjs",

@@ -1,7 +1,0 @@
-#!/bin/sh
-set -eu
-test -t 1 || { echo 'Use an interactive Railway SSH terminal.' >&2; exit 1; }
-test ! -e /data/state/paired || { echo 'Already paired.'; exit 1; }
-cd /app/vendor/whatsapp-bridge
-export REQUIRE_EXISTING_SESSION=false COPILOT_PAIR_ONLY=1 API_KEY="${COPILOT_BRIDGE_TOKEN:?}"
-exec flock -n /data/pair.lock runuser -u copilot --preserve-environment -- /app/bridge

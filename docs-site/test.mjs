@@ -1,8 +1,11 @@
-import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {fileURLToPath} from 'node:url';
-const root=path.dirname(fileURLToPath(import.meta.url)),dist=path.join(root,'dist'),read=f=>fs.readFileSync(path.join(dist,f),'utf8');
-for(const f of ['index.html','AGENTS.md','llms.txt','llms-full.txt','install.json','tools.json','robots.txt','sitemap.xml','skills/install-whatsapp-copilot/SKILL.md','docs/quickstart.md','docs/security.md','docs/tools.md','docs/tools/index.html','docs/index.html'])assert.ok(read(f).length>20,f);
-const m=JSON.parse(read('install.json')),c=JSON.parse(read('tools.json'));assert.equal(m.version,'11.0.1');assert.equal(c.version,m.version);assert.equal(m.source.ref,'v'+m.version);assert.equal(m.steps[1].human_required,true);assert.equal(m.constraints.no_automatic_writes,true);assert.equal(m.source.access,'public');assert.equal(c.tools.length,94);assert.equal(c.compact_names.length,58);assert.equal(new Set(c.tools.map(t=>t.name)).size,94);
-for(const n of ['start_call','tool_search','conversation_context','interpret_media','icloud_calendar_status'])assert.ok(c.tools.some(t=>t.name===n));
-function walk(dir){return fs.readdirSync(dir,{withFileTypes:true}).flatMap(e=>e.isDirectory()?walk(path.join(dir,e.name)):[path.join(dir,e.name)]);}
-for(const p of walk(dist)){const s=fs.readFileSync(p,'utf8');assert.ok(!/-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|AIza[0-9A-Za-z_-]{35}|gh[pousr]_[A-Za-z0-9]{30,}|https:\/\/[^\/\s"]+\.up\.railway\.app/i.test(s),'Possible private deployment data: '+p);if(p.endsWith('.html')){assert.ok(s.includes('<main id="main">'));for(const x of s.matchAll(/(?:href|src)="(\/[^"]*)"/g)){const u=x[1].split(/[?#]/)[0];let file=path.join(dist,u);if(u.endsWith('/'))file=path.join(file,'index.html');assert.ok(fs.existsSync(file),'Broken link: '+u+' in '+p);}}}
-const landing=read('index.html');assert.ok(landing.includes('Signal Atlas'));assert.ok(landing.includes('data-copy="install-commands"'));assert.ok(landing.includes('data-copy="agent-prompt"'));assert.equal((landing.match(/data-route-panel=/g)||[]).length,4);assert.equal((read('docs/tools/index.html').match(/data-tool=/g)||[]).length,94);assert.ok(m.source.clone_command.includes('MN-company/whatsapp-copilot.git'));assert.ok(!read('llms-full.txt').includes('private source access'));console.log('Static site, 94 tool contracts, links and install manifest verified');
+import fs from 'node:fs';
+import assert from 'node:assert/strict';
+const root=new URL('./dist/',import.meta.url);
+const read=p=>fs.readFileSync(new URL(p,root),'utf8');
+const catalog=JSON.parse(read('tools.json'));
+assert.equal(catalog.tools.length,94);
+assert.equal(new Set(catalog.tools.map(x=>x.name)).size,94);
+for(const p of ['index.html','docs/overview/index.html','docs/operations/index.html','docs/security/index.html','docs/agents/index.html','docs/soul/index.html','docs/tools/index.html','llms.txt','llms-full.txt','styles.css'])assert.ok(read(p).length>20,p);
+assert.ok(read('llms-full.txt').includes('SOUL'));
+assert.ok(!read('llms-full.txt').includes('python3 scripts/setup.py'));
+console.log('V13 docs: contracts and canonical pages verified');
