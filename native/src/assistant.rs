@@ -96,7 +96,8 @@ impl Store{
                 ensure!(!j.ends_with("@g.us"),"automatic groups not supported");
                 ensure!(p["scope"].as_str().is_some_and(|s|!s.trim().is_empty()),"scope required");
             }
-            p["activated_ms"]=json!(now());
+            if changes.get("confirmed_by_user")==Some(&Value::Bool(true)){p["legacy_review_required"]=json!(false);}
+            if p!=prior||p["activated_ms"].is_null(){p["activated_ms"]=json!(now());}
             sql_query("INSERT INTO conversation_policies(chat,payload) VALUES(?,?) ON CONFLICT(chat) DO UPDATE SET payload=excluded.payload").bind::<Text,_>(j).bind::<Text,_>(p.to_string()).execute(c)?;
             audit(c,"conversation_policy",j,"updated")?;
             Ok(p)

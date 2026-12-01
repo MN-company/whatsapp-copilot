@@ -59,9 +59,9 @@ struct Observer { connected:Arc<AtomicBool>, qr:Qr, offers:Offers, store:Arc<Sto
 impl EventHandler for Observer {
     fn handle_event(&self,event:Arc<Event>) {
         match &*event {
-            Event::Connected(_) => { eprintln!("v12: WhatsApp connected"); self.live_ready.store(false,Ordering::Release);self.connected.store(true,Ordering::Release); if let Ok(mut q)=self.qr.lock(){*q=None;} }
+            Event::Connected(_) => { println!("v13: WhatsApp connected"); self.live_ready.store(false,Ordering::Release);autopilot::note_ready(false);self.connected.store(true,Ordering::Release); if let Ok(mut q)=self.qr.lock(){*q=None;} }
             Event::Disconnected(_) | Event::LoggedOut(_) => {
-                eprintln!("v12: WhatsApp disconnected"); self.live_ready.store(false,Ordering::Release);self.connected.store(false,Ordering::Release);
+                println!("v13: WhatsApp disconnected"); self.live_ready.store(false,Ordering::Release);autopilot::note_ready(false);self.connected.store(false,Ordering::Release);
                 if let Ok(mut q)=self.qr.lock(){*q=None;}
                 if let Ok(mut o)=self.offers.lock(){o.clear();}
             }
@@ -69,7 +69,7 @@ impl EventHandler for Observer {
                 let job=history::Job{event:event.clone(),own_pn:self.client.pn().map(|j|j.to_string()),own_lid:self.client.lid().map(|j|j.to_string())};
                 if self.history_jobs.try_send(job).is_err(){self.errors.fetch_add(1,Ordering::Relaxed);}
             }
-            Event::OfflineSyncCompleted(_)=>{self.live_ready.store(true,Ordering::Release);
+            Event::OfflineSyncCompleted(_)=>{self.live_ready.store(true,Ordering::Release);autopilot::note_ready(true);println!("v13: offline sync completed; live event gate open");
                 let client=self.client.clone();let store=self.store.clone();
                 tokio::spawn(async move{
                     let last=store.dash_setting("contacts_snapshot_at").ok().and_then(|v|v.as_i64()).unwrap_or(0);
@@ -80,8 +80,10 @@ impl EventHandler for Observer {
                     }
                 });
             }
-            Event::Messages(batch) if self.live_ready.load(Ordering::Acquire)&&(autopilot::enabled()||learning::enabled()||organizer::self_enabled())&&matches!(batch.origin,BatchOrigin::Live)=>{
+            Event::OfflineSyncInterrupted(_)=>{self.live_ready.store(false,Ordering::Release);autopilot::note_ready(false);println!("v13: offline sync interrupted; live event gate closed");}
+            Event::Messages(batch) if autopilot::enabled()||learning::enabled()||organizer::self_enabled()=>{
                 for m in batch.iter(){
+                    if !autopilot::allow_live_event(self.live_ready.load(Ordering::Acquire),matches!(batch.origin,BatchOrigin::Live),m.info.is_offline){continue}
                     if m.ephemeral_expiration.unwrap_or(0)>0||m.message.is_view_once()||m.message.is_ephemeral(){continue}
                     let chat=m.info.source.chat.to_string();
                     if m.info.source.is_from_me{
@@ -458,17 +460,17 @@ async fn run_once()->Result<bool> {
         let lock=OpenOptions::new().create(true).truncate(false).read(true).write(true).mode(0o600).open(root.join("owner.lock"))?;lock.try_lock_exclusive()?;
         let s=Store::open(&root.join("copilot-rust.db"))?;let result=if std::env::args().nth(1).as_deref()==Some("import-workspace"){import::import_workspace(&s,&source)?}else{import::import(&s,&source)?};println!("{}",result);drop(lock);return Ok(false)
     }
-    eprintln!("v12: starting native runtime");
+    println!("v13: starting native runtime");
     let token=std::env::var("V12_OPERATOR_TOKEN").context("V12_OPERATOR_TOKEN required")?;
     anyhow::ensure!(token.len()>=32,"operator token too short");
     let mcp_token=std::env::var("COPILOT_MCP_TOKEN").context("MCP token required")?;
     anyhow::ensure!(mcp_token.len()>=32,"MCP token too short");
-    eprintln!("v12: credential configuration validated");
+    println!("v13: credential configuration validated");
     // Railway's PORT is authoritative, with V12_PORT as local fallback.
     let port=std::env::var("PORT").or_else(|_|std::env::var("V12_PORT")).unwrap_or_else(|_|"8092".into()).parse::<u16>().context("invalid HTTP port")?;
     let bind=if std::env::var("V12_REMOTE_INGRESS").as_deref()==Ok("1"){"0.0.0.0"}else{"127.0.0.1"};
     let listener=tokio::net::TcpListener::bind((bind,port)).await.context("HTTP bind failed")?;
-    eprintln!("v12: listener bound to {bind}:{port}");
+    println!("v13: listener bound to {bind}:{port}");
     let root=PathBuf::from(std::env::var("V12_STATE_DIR").unwrap_or_else(|_|"./state-v12".into()));
     fs::create_dir_all(&root)?;
     let root=root.canonicalize()?;
@@ -476,15 +478,15 @@ async fn run_once()->Result<bool> {
     fs::set_permissions(&root,fs::Permissions::from_mode(0o700))?;
     let lock=OpenOptions::new().create(true).truncate(false).read(true).write(true).mode(0o600).open(root.join("owner.lock"))?;
     lock.try_lock_exclusive().context("session already owned")?;
-    eprintln!("v12: state directory locked");
+    println!("v13: state directory locked");
     let sqlite=SqliteStore::open(root.join("whatsapp-rust.db").to_str().context("path")?).await.map_err(|_|anyhow::anyhow!("WhatsApp store open failed"))?;
-    eprintln!("v12: WhatsApp database opened");
+    println!("v13: WhatsApp database opened");
     let store=Arc::new(Store::open(&root.join("copilot-rust.db"))?);
-    eprintln!("v12: Copilot database opened");
+    println!("v13: Copilot database opened");
     let connected=Arc::new(AtomicBool::new(false));let qr:Qr=Arc::new(Mutex::new(None));let offers:Offers=Arc::new(Mutex::new(HashMap::new()));let ingest_errors=Arc::new(AtomicU64::new(0));
     let qr2=qr.clone();let st=store.clone();let errs=ingest_errors.clone();
     let bot=Bot::builder().with_backend(sqlite)
-        .on_qr_code(move |code,ttl|{let qr=qr2.clone();async move{if let Ok(mut q)=qr.lock(){*q=Some((code,Instant::now()+ttl));eprintln!("v12: pairing QR available");}}})
+        .on_qr_code(move |code,ttl|{let qr=qr2.clone();async move{if let Ok(mut q)=qr.lock(){*q=Some((code,Instant::now()+ttl));println!("v13: pairing QR available");}}})
         .on_message(move|ctx|{let st=st.clone();let errs=errs.clone();async move{
             if ctx.ephemeral_expiration.unwrap_or(0)>0||ctx.message.is_view_once()||ctx.message.is_ephemeral(){return;}
             let base=ctx.message.get_base_message();
@@ -495,7 +497,7 @@ async fn run_once()->Result<bool> {
             if !matches!(tokio::task::spawn_blocking(move||{let chat=m.chat.clone();let id=m.id.clone();let sender=m.sender.clone();let ts=m.timestamp.parse::<i64>().unwrap_or(0);st.ingest_meta(m,&name,media,&filename)?;st.capture_poll(&poll_msg,&chat,&id,&sender,ts)?;if let Some(d)=descriptor{st.save_descriptor(&chat,&id,&d)?;}Ok::<_,anyhow::Error>(())}).await,Ok(Ok(()))){errs.fetch_add(1,Ordering::Relaxed);}
         }})
         .build().await.map_err(|_|anyhow::anyhow!("WhatsApp client build failed"))?;
-    eprintln!("v12: WhatsApp client constructed");
+    println!("v13: WhatsApp client constructed");
     let client=bot.client();
     let (jobs,job_rx)=tokio::sync::mpsc::channel(64);
     let (self_jobs,self_rx)=tokio::sync::mpsc::channel(16);
@@ -506,7 +508,7 @@ async fn run_once()->Result<bool> {
     let _backup=tokio::spawn(backup::scheduled(root.clone()));
     let _push=tokio::spawn(push::run(state.clone()));
     let monitor_state=state.clone();
-    let _monitor=tokio::spawn(async move{let mut tick=tokio::time::interval(Duration::from_secs(300));loop{tick.tick().await;let st=monitor_state.store.clone();let connected=monitor_state.connected.load(Ordering::Acquire);let errors=monitor_state.ingest_errors.load(Ordering::Relaxed);let usage=st.provider_usage().unwrap_or(Value::Null);let rss=std::fs::read_to_string("/proc/self/status").ok().and_then(|v|v.lines().find(|l|l.starts_with("VmRSS:")).and_then(|l|l.split_whitespace().nth(1)).and_then(|v|v.parse::<u64>().ok()));eprintln!("v12_monitor connected={connected} ingest_errors={errors} rss_kb={rss:?} provider_requests={} vectors={}",usage["reserved_provider_requests"],usage["cached_memory_vectors"]);}});
+    let _monitor=tokio::spawn(async move{let mut tick=tokio::time::interval(Duration::from_secs(300));loop{tick.tick().await;let st=monitor_state.store.clone();let connected=monitor_state.connected.load(Ordering::Acquire);let errors=monitor_state.ingest_errors.load(Ordering::Relaxed);let usage=st.provider_usage().unwrap_or(Value::Null);let rss=std::fs::read_to_string("/proc/self/status").ok().and_then(|v|v.lines().find(|l|l.starts_with("VmRSS:")).and_then(|l|l.split_whitespace().nth(1)).and_then(|v|v.parse::<u64>().ok()));println!("v13_monitor connected={connected} ingest_errors={errors} rss_kb={rss:?} provider_requests={} vectors={}",usage["reserved_provider_requests"],usage["cached_memory_vectors"]);}});
     let _auto=tokio::spawn(auto_answer(state.clone()));
     let _autopilot=tokio::spawn(autopilot::run(state.clone(),job_rx));
     let _organizer=tokio::spawn(organizer::run(state.clone()));
@@ -515,7 +517,7 @@ async fn run_once()->Result<bool> {
     let _workers=AbortWorkers(vec![_history.abort_handle(),_backup.abort_handle(),_push.abort_handle(),_monitor.abort_handle(),_auto.abort_handle(),_autopilot.abort_handle(),_organizer.abort_handle(),_selfchat.abort_handle()]);
     let app=Router::new().route("/mcp",post(mcp::handle)).route("/mcp/",post(mcp::handle)).route("/mcp/compact",post(mcp::handle)).route("/mcp/compact/",post(mcp::handle)).route("/mcp/adaptive",post(mcp::handle)).route("/mcp/adaptive/",post(mcp::handle)).route("/mcp/full",post(mcp::handle)).route("/mcp/full/",post(mcp::handle)).route("/v12/pair.svg",get(operator::qr_svg)).route("/v12/health",get(health)).route("/v12/pair",get(pairing)).route("/v12/messages",get(recent)).route("/v12/send",post(send)).route("/v12/offers",get(pending_offers)).route("/v12/calls",post(dial)).route("/v12/calls/{id}/accept",post(answer)).route("/v12/calls/{id}/end",post(end)).route("/v12/calls/{id}/audio",post(audio_in).get(audio_out)).layer(axum::extract::DefaultBodyLimit::max(7_000_000)).layer(middleware::from_fn_with_state(state.clone(),auth)).with_state(state.clone()).merge(operator::public_routes()).merge(dashboard::routes(state.clone())).merge(calendar::routes(state.clone())).merge(client_api::routes(state.clone())).merge(Router::new().route("/readyz",get(|State(s):State<Arc<App>>|async move{if s.connected.load(Ordering::Acquire){StatusCode::OK}else{StatusCode::SERVICE_UNAVAILABLE}})).with_state(state.clone()));
     let mut handle=bot.spawn();
-    eprintln!("v12: HTTP serving on {bind}:{port}");
+    println!("v13: HTTP serving on {bind}:{port}");
     let server=axum::serve(listener,app).into_future();
     tokio::pin!(server);
     // A terminal WhatsApp verdict must never remove the operator UI or be polled twice.
@@ -528,7 +530,7 @@ async fn run_once()->Result<bool> {
         state.client_running.store(false,Ordering::Release);
         state.connected.store(false,Ordering::Release);
         if let Ok(mut q)=state.qr.lock(){*q=None;}
-        eprintln!("v12: WhatsApp run ended; preparing fresh client");
+        println!("v13: WhatsApp run ended; preparing fresh client");
         // Do not call BotHandle::shutdown after consuming its one-shot completion.
         let _=tokio::time::timeout(Duration::from_secs(5),state.client.shutdown()).await;
         let restart=tokio::select!{
@@ -536,7 +538,7 @@ async fn run_once()->Result<bool> {
             _=operator_shutdown_signal()=>false,
             _=tokio::time::sleep(Duration::from_secs(10))=>true
         };
-        if restart{eprintln!("v12: restarting native runtime with persistent session");}
+        if restart{println!("v13: restarting native runtime with persistent session");}
         return Ok(restart);
     }else{
         let _=handle.shutdown().await;

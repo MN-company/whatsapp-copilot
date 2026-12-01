@@ -13,10 +13,23 @@ static RUNNING:AtomicBool=AtomicBool::new(false);
 static RECEIVED:AtomicU64=AtomicU64::new(0);
 static COMPLETED:AtomicU64=AtomicU64::new(0);
 static DROPPED:AtomicU64=AtomicU64::new(0);
+static LIVE_READY:AtomicBool=AtomicBool::new(false);
+static LIVE_SEEN:AtomicU64=AtomicU64::new(0);
+static OFFLINE_SKIPPED:AtomicU64=AtomicU64::new(0);
+static GATE_SKIPPED:AtomicU64=AtomicU64::new(0);
+static JOB_ERRORS:AtomicU64=AtomicU64::new(0);
+pub fn note_ready(v:bool){LIVE_READY.store(v,Ordering::Release);}
+fn live_provenance(ready:bool,live_batch:bool,offline:bool)->bool{ready&&live_batch&&!offline}
+pub fn allow_live_event(ready:bool,live_batch:bool,offline:bool)->bool{
+ if offline||!live_batch{OFFLINE_SKIPPED.fetch_add(1,Ordering::Relaxed);}
+ else if !ready{GATE_SKIPPED.fetch_add(1,Ordering::Relaxed);}
+ else{LIVE_SEEN.fetch_add(1,Ordering::Relaxed);}
+ live_provenance(ready,live_batch,offline)
+}
 struct Running;
-impl Drop for Running{fn drop(&mut self){RUNNING.store(false,Ordering::Release);}}
+impl Drop for Running{fn drop(&mut self){RUNNING.store(false,Ordering::Release);note_ready(false);}}
 pub fn note_drop(){DROPPED.fetch_add(1,Ordering::Relaxed);}
-pub fn status()->Value{json!({"configured":enabled(),"worker_running":RUNNING.load(Ordering::Acquire),"jobs_received":RECEIVED.load(Ordering::Relaxed),"jobs_completed":COMPLETED.load(Ordering::Relaxed),"jobs_dropped":DROPPED.load(Ordering::Relaxed)})}
+pub fn status()->Value{json!({"configured":enabled(),"worker_running":RUNNING.load(Ordering::Acquire),"jobs_received":RECEIVED.load(Ordering::Relaxed),"jobs_completed":COMPLETED.load(Ordering::Relaxed),"jobs_dropped":DROPPED.load(Ordering::Relaxed),"job_errors":JOB_ERRORS.load(Ordering::Relaxed),"live_event_gate_ready":LIVE_READY.load(Ordering::Acquire),"live_events_seen":LIVE_SEEN.load(Ordering::Relaxed),"offline_events_skipped":OFFLINE_SKIPPED.load(Ordering::Relaxed),"pre_ready_events_skipped":GATE_SKIPPED.load(Ordering::Relaxed),"counter_scope":"current_process"})}
 pub(crate) fn private_chat(chat:&str)->bool{
     chat.split_once('@').is_some_and(|(id,domain)|!id.is_empty()&&id.bytes().all(|b|b.is_ascii_digit())&&matches!(domain,"s.whatsapp.net"|"lid"))
 }
@@ -150,7 +163,7 @@ pub async fn run(s:Arc<App>,mut rx:tokio::sync::mpsc::Receiver<Job>){
     for _ in 0..lanes{
         let (tx,mut worker)=tokio::sync::mpsc::channel::<Job>(16);
         txs.push(tx);let s=s.clone();let client=client.clone();
-        tasks.spawn(async move{while let Some(j)=worker.recv().await{let _=process(&s,&client,&j).await;COMPLETED.fetch_add(1,Ordering::Relaxed);}});
+        tasks.spawn(async move{while let Some(j)=worker.recv().await{if process(&s,&client,&j).await.is_err(){JOB_ERRORS.fetch_add(1,Ordering::Relaxed);eprintln!("v13: autopilot local processing error");}COMPLETED.fetch_add(1,Ordering::Relaxed);}});
     }
     while let Some(j)=rx.recv().await{
         RECEIVED.fetch_add(1,Ordering::Relaxed);
@@ -181,3 +194,5 @@ pub async fn run(s:Arc<App>,mut rx:tokio::sync::mpsc::Receiver<Job>){
     s.auto_finish(&j,"accepted","unexpected","remote","").unwrap();
     let v=s.reply_events(&j.chat,10).unwrap();assert_eq!(v["events"][0]["state"],"unknown_no_retry");assert_eq!(v["events"][0]["remote_message_id"],"");
 }}
+
+#[cfg(test)]mod provenance_tests{use super::*;#[test]fn live_batch_is_not_proof_of_live_provenance(){assert!(live_provenance(true,true,false));assert!(!live_provenance(true,true,true));assert!(!live_provenance(true,false,false));assert!(!live_provenance(false,true,false));}}

@@ -24,7 +24,7 @@ pub async fn scheduled(root:std::path::PathBuf){
     loop{
         let valid=tokio::task::spawn_blocking({let root=root.clone();move||status(&root)}).await;
         let fresh=matches!(valid,Ok(Ok(ref v)) if v["verified_copy_present"]==true&&v["application_restore_tested"]==true&&v["created_at"].as_str().and_then(|t|chrono::DateTime::parse_from_rfc3339(t).ok()).is_some_and(|t|chrono::Utc::now().signed_duration_since(t.with_timezone(&chrono::Utc)).num_hours()<24));
-        if !fresh{match online(root.clone()).await{Ok(_)=>eprintln!("v12: local backup verified"),Err(_)=>eprintln!("v12: local backup failed")}}
+        if !fresh{match online(root.clone()).await{Ok(_)=>println!("v13: local backup verified"),Err(_)=>eprintln!("v12: local backup failed")}}
         if crate::external_backup::sync(&root).await.is_err(){eprintln!("v12: external backup verification unavailable");}
         tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
     }

@@ -170,7 +170,7 @@ pub async fn sync(root:&Path)->Result<()>{
     let path=root.join("backups/external.json");let tmp=root.join("backups/external.tmp");
     let _=fs::remove_file(&tmp);write_private(&tmp,&serde_json::to_vec(&p)?)?;fs::rename(tmp,path)?;
     fs::File::open(root.join("backups"))?.sync_all()?;
-    eprintln!("v12: encrypted off-volume backup restored and verified");
+    println!("v13: encrypted off-volume backup restored and verified");
     Ok(())
 }
 pub async fn restore_latest(dest:PathBuf)->Result<Value>{

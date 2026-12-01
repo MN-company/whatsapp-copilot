@@ -218,7 +218,7 @@ pub async fn invoke(s:Arc<App>,n:&str,a:Value)->Result<Value>{
             let fresh=probe["at"].as_i64().is_some_and(|t|chrono::Utc::now().timestamp()-t<86400);
             return Ok(json!({"connected":connected,"single_session":true,"gemini_configured":configured,"outbound_paused":paused,"local_preconditions_met":connected&&configured&&!paused,"provider_verified":fresh&&probe["ok"]==true,"synthetic_probe":probe,"live_call_verified":false,"calls_started":0}));
         }
-        "system_diagnostics"=>{let (messages,chats)=s.store.counts()?;return Ok(json!({"backend":"rust","connected":s.connected.load(Ordering::Acquire),"message_count":messages,"chat_count":chats,"ingest_errors":s.ingest_errors.load(Ordering::Relaxed),"history_complete":false,"production_ready":false,"provider_usage":s.store.provider_usage()?,"autopilot":super::autopilot::status()}));}
+        "system_diagnostics"=>{let (messages,chats)=s.store.counts()?;return Ok(json!({"backend":"rust","connected":s.connected.load(Ordering::Acquire),"message_count":messages,"chat_count":chats,"ingest_errors":s.ingest_errors.load(Ordering::Relaxed),"history_complete":false,"production_ready":false,"provider_usage":s.store.provider_usage()?,"memory":s.store.memory_status()?,"autopilot":super::autopilot::status()}));}
         "extended_get_blocklist"=>{online(&s)?;let rows=s.client.blocking().get_blocklist().await?;return Ok(json!({"blocked":rows.iter().map(|r|json!({"jid":r.jid.to_string(),"timestamp":r.timestamp})).collect::<Vec<_>>()}));}
         "extended_get_group_info"=>{
             online(&s)?;let j=group(&a,"group_jid")?;let g=s.client.groups().fetch_metadata(&j).await?;

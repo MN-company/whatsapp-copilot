@@ -68,6 +68,12 @@ impl Store{
             .bind::<Text,_>(k).bind::<Nullable<Text>,_>(chat).bind::<Nullable<Text>,_>(chat).bind::<Nullable<Text>,_>(q).bind::<Nullable<Text>,_>(q).bind::<Integer,_>(limit).load::<Record>(&mut *c)?;
         rows.iter().map(Record::value).collect()
     }
+    pub(crate) fn memory_status(&self)->Result<Value>{
+        #[derive(QueryableByName)]struct Totals{#[diesel(sql_type=BigInt)]total:i64,#[diesel(sql_type=BigInt)]confirmed:i64}
+        let mut c=self.0.lock().map_err(|_|anyhow::anyhow!("store unavailable"))?;
+        let t=sql_query("SELECT COUNT(*) AS total,COALESCE(SUM(CASE WHEN json_extract(payload,'$.confirmed_by_user')=1 AND json_extract(payload,'$.status')='active' THEN 1 ELSE 0 END),0) AS confirmed FROM records WHERE kind IN ('memory','correction')").get_result::<Totals>(&mut *c)?;
+        Ok(json!({"records_total":t.total,"confirmed_active_before_validity_filter":t.confirmed,"empty":t.total==0,"automatic_confirmation":false}))
+    }
     pub(crate) fn memory_candidates(&self,chat:Option<&str>)->Result<Vec<Value>>{
         let mut c=self.0.lock().map_err(|_|anyhow::anyhow!("store unavailable"))?;
         let rows=sql_query(format!("{SELECT} WHERE kind IN ('memory','correction') AND (? IS NULL OR chat=?) AND json_extract(payload,'$.confirmed_by_user')=1 AND json_extract(payload,'$.status')='active' ORDER BY updated_ms DESC,id LIMIT 2001"))

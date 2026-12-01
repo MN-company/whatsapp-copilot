@@ -66,28 +66,32 @@ fn parse(message:Message)->Result<Option<Value>>{
         _=>Ok(None)
     }
 }
-// End-to-end synthetic provider check, with no WhatsApp handle, contact, or user content.
+// An explicit initial user turn is deterministic and supported by Gemini Live.
+fn initial_turn(text:&str)->Value{json!({"clientContent":{"turns":[{"role":"user","parts":[{"text":text}]}],"turnComplete":true}})}
+// Synthetic provider OUTPUT check. No real call, microphone data or recipient.
 static PREFLIGHT_LOCK:tokio::sync::Mutex<()>=tokio::sync::Mutex::const_new(());
 pub async fn preflight(config:&Value)->Value{
     let Ok(_guard)=PREFLIGHT_LOCK.try_lock()else{return json!({"ok":false,"status":"probe_running","live_call_verified":false,"calls_started":0})};
     let begin=std::time::Instant::now();
     let mut setup_ms=None;
     let mut first_audio_ms=None;
+    let mut failure="timeout";
+    let mut events=0u64;let mut turn_complete=false;
     let result=tokio::time::timeout(Duration::from_secs(30),async{
-        let mut clean=config.clone();clean["instructions"]=json!("");
+        let clean=json!({"language":config["language"],"voice":config["voice"],"instructions":"","shareable_context":[]});
         let mut socket=connect("Synthetic local audio diagnostic. Say only OK. Never use tools.",&clean).await?.raw;
         setup_ms=Some(begin.elapsed().as_millis() as u64);
-        // 300 ms of generated silence, followed by a fixed instruction; no microphone data.
-        let audio=STANDARD.encode(vec![0u8;9600]);
-        send(&mut socket,json!({"realtimeInput":{"audio":{"mimeType":"audio/pcm;rate=16000","data":audio}}})).await?;
-        send(&mut socket,json!({"realtimeInput":{"audioStreamEnd":true}})).await?;
-        let sent=std::time::Instant::now();
-        send(&mut socket,json!({"realtimeInput":{"text":"Say OK once."}})).await?;
+        // Silence plus audioStreamEnd does not establish a spoken turn. Trigger one explicit text turn.
+        failure="send_failed";let sent=std::time::Instant::now();
+        send(&mut socket,initial_turn("Say OK once.")).await?;
+        failure="audio_timeout";
         let mut down=Downsample::default();let mut frames=VecDeque::new();
         while let Some(message)=socket.next().await{
             let Some(v)=parse(message.map_err(|_|anyhow::anyhow!("provider read failed"))?)?else{continue};
-            ensure!(v.get("error").is_none()&&v.get("goAway").is_none(),"provider rejected probe");
-            ensure!(v.get("toolCall").is_none(),"unexpected tool call");
+            events+=1;
+            if v.get("error").is_some()||v.get("goAway").is_some(){failure="provider_rejected_or_goaway";bail!("provider rejected probe")}
+            if v.get("toolCall").is_some(){failure="unexpected_tool_call";bail!("unexpected tool call")}
+            turn_complete|=v.pointer("/serverContent/turnComplete").and_then(Value::as_bool)==Some(true);
             if let Some(parts)=v.pointer("/serverContent/modelTurn/parts").and_then(Value::as_array){
                 for p in parts{
                     let Some(data)=p.get("inlineData")else{continue};
@@ -99,11 +103,12 @@ pub async fn preflight(config:&Value)->Value{
                     if frames.len()>=FRAME&&frames.iter().any(|x|*x!=0){let _=socket.close(None).await;return Ok::<_,anyhow::Error>(frames.len());}
                 }
             }
+            if turn_complete{failure="turn_completed_without_usable_audio";bail!("no usable synthetic audio returned")}
         }
-        bail!("no synthetic audio returned")
+        failure="provider_closed_without_audio";bail!("no synthetic audio returned")
     }).await;
     let samples=match result{Ok(Ok(n))=>Some(n),_=>None};
-    json!({"ok":samples.is_some(),"status":if samples.is_some(){"synthetic_audio_verified"}else if setup_ms.is_some(){"audio_unverified"}else{"setup_failed"},"at":chrono::Utc::now().timestamp(),"setup_ms":setup_ms,"first_audio_ms":first_audio_ms,"pcm_samples_16khz":samples,"provider_verified":samples.is_some(),"live_call_verified":false,"calls_started":0})
+    json!({"ok":samples.is_some(),"status":if samples.is_some(){"synthetic_audio_verified"}else if setup_ms.is_some(){"audio_unverified"}else{"setup_failed"},"at":chrono::Utc::now().timestamp(),"setup_ms":setup_ms,"first_audio_ms":first_audio_ms,"pcm_samples_16khz":samples,"provider_verified":samples.is_some(),"live_call_verified":false,"calls_started":0,"probe_mode":"explicit_text_turn_to_audio","audio_input_verified":false,"server_events":events,"turn_completed":turn_complete,"failure_reason":if samples.is_some(){Value::Null}else if setup_ms.is_none(){json!("setup_failed")}else{json!(failure)}})
 }
 #[derive(Default)]
 struct Downsample{tail:Vec<i16>}
@@ -161,7 +166,7 @@ async fn bridge_once(mut socket:RawSocket,source:&async_channel::Receiver<Vec<i1
     let mut down=Downsample::default();
     let mut tick=tokio::time::interval(Duration::from_millis(60));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    if greet{send(&mut socket,json!({"realtimeInput":{"text":"Presentati brevemente come assistente AI, informa della trascrizione e avvia la conversazione."}})).await?;}
+    if greet{send(&mut socket,initial_turn("Presentati brevemente come assistente AI, informa della trascrizione e avvia la conversazione.")).await?;}
     // Independent transport writer: slow network writes cannot block playback or barge-in.
     let (mut writer,mut reader)=socket.split();
     // 12 x 20ms frames, bounded under network backpressure.
@@ -299,4 +304,8 @@ async fn bridge_once(mut socket:RawSocket,source:&async_channel::Receiver<Vec<i1
  }).await.unwrap();
  assert!(matches!(exit.unwrap(),Exit::Reconnect));assert_eq!(played[0],42);assert_eq!(resume.as_deref(),Some("mock-handle"));assert_eq!(stats.samples,320);provider.await.unwrap();
 }
+}
+
+#[cfg(test)]mod explicit_turn_tests{use super::*;
+#[test]fn greeting_is_a_complete_user_turn(){let v=initial_turn("fixture");assert_eq!(v["clientContent"]["turnComplete"],true);assert_eq!(v.pointer("/clientContent/turns/0/role").unwrap(),"user");assert_eq!(v.pointer("/clientContent/turns/0/parts/0/text").unwrap(),"fixture");assert!(v.get("realtimeInput").is_none());}
 }
