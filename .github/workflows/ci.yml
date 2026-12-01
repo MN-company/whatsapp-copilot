@@ -37,9 +37,9 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/leak-report"
           status=0
-          docker run --rm -v "$PWD:/repo:ro" -v "$RUNNER_TEMP/leak-report:/report" ghcr.io/gitleaks/gitleaks:v8.24.2 git /repo --redact=100 --no-banner --log-opts=--all --report-format=json --report-path=/report/history.json || status=$?
+          docker run --rm -v "$PWD:/repo:ro" -v "$RUNNER_TEMP/leak-report:/report" ghcr.io/gitleaks/gitleaks:v8.24.2 git /repo --redact=100 --no-banner --gitleaks-ignore-path=/repo/.gitleaksignore --log-opts=--all --report-format=json --report-path=/report/history.json || status=$?
           tree_status=0
-          docker run --rm -v "$PWD:/repo:ro" -v "$RUNNER_TEMP/leak-report:/report" ghcr.io/gitleaks/gitleaks:v8.24.2 dir /repo --redact=100 --no-banner --report-format=json --report-path=/report/tree.json || tree_status=$?
+          docker run --rm -v "$PWD:/repo:ro" -v "$RUNNER_TEMP/leak-report:/report" ghcr.io/gitleaks/gitleaks:v8.24.2 dir /repo --redact=100 --no-banner --gitleaks-ignore-path=/repo/.gitleaksignore --report-format=json --report-path=/report/tree.json || tree_status=$?
           python3 - "$RUNNER_TEMP/leak-report" <<'PY'
           import json, pathlib, sys
           root = pathlib.Path(sys.argv[1])

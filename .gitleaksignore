@@ -1,0 +1,3 @@
+# Verified synthetic key inside #[cfg(test)] dashboard session fixture, not runtime credentials. Exact fingerprints only.
+1514a5a12b0c40d67ebecdf20fb76f5cd88b6448:native/src/dashboard.rs:generic-api-key:173
+/repo/native/src/dashboard.rs:generic-api-key:173
