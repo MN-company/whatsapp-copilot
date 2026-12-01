@@ -32,8 +32,27 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Scan tracked source and existing public history (redacted)
-        run: docker run --rm -v "$PWD:/repo:ro" ghcr.io/gitleaks/gitleaks:v8.24.2 git /repo --redact --no-banner --log-opts=--all
+      - name: Scan public history and source (metadata only)
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/leak-report"
+          status=0
+          docker run --rm -v "$PWD:/repo:ro" -v "$RUNNER_TEMP/leak-report:/report" ghcr.io/gitleaks/gitleaks:v8.24.2 git /repo --redact=100 --no-banner --log-opts=--all --report-format=json --report-path=/report/history.json || status=$?
+          tree_status=0
+          docker run --rm -v "$PWD:/repo:ro" -v "$RUNNER_TEMP/leak-report:/report" ghcr.io/gitleaks/gitleaks:v8.24.2 dir /repo --redact=100 --no-banner --report-format=json --report-path=/report/tree.json || tree_status=$?
+          python3 - "$RUNNER_TEMP/leak-report" <<'PY'
+          import json, pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          for name in ("history", "tree"):
+              file = root / (name + ".json")
+              if not file.exists():
+                  print(name, "report unavailable")
+                  continue
+              for finding in json.loads(file.read_text()) or []:
+                  print(json.dumps({"scan": name, **{k: finding.get(k) for k in ("RuleID", "File", "StartLine", "Commit", "Fingerprint")}}))
+          PY
+          rm -rf "$RUNNER_TEMP/leak-report"
+          test "$status" -eq 0 && test "$tree_status" -eq 0
   docs:
     runs-on: ubuntu-latest
     steps:
