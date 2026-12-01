@@ -19,6 +19,11 @@ static OFFLINE_SKIPPED:AtomicU64=AtomicU64::new(0);
 static GATE_SKIPPED:AtomicU64=AtomicU64::new(0);
 static JOB_ERRORS:AtomicU64=AtomicU64::new(0);
 pub fn note_ready(v:bool){LIVE_READY.store(v,Ordering::Release);}
+#[derive(Clone,Copy)]pub(crate) enum ReadinessEvent{Connected,OfflineComplete,Interrupted}
+pub(crate) fn transition_ready(ready:&AtomicBool,event:ReadinessEvent){
+ match event{ReadinessEvent::Connected=>{},ReadinessEvent::OfflineComplete=>{ready.store(true,Ordering::Release);note_ready(true);},ReadinessEvent::Interrupted=>{ready.store(false,Ordering::Release);note_ready(false);}}
+}
+
 fn live_provenance(ready:bool,live_batch:bool,offline:bool)->bool{ready&&live_batch&&!offline}
 pub fn allow_live_event(ready:bool,live_batch:bool,offline:bool)->bool{
  if offline||!live_batch{OFFLINE_SKIPPED.fetch_add(1,Ordering::Relaxed);}
@@ -196,3 +201,18 @@ pub async fn run(s:Arc<App>,mut rx:tokio::sync::mpsc::Receiver<Job>){
 }}
 
 #[cfg(test)]mod provenance_tests{use super::*;#[test]fn live_batch_is_not_proof_of_live_provenance(){assert!(live_provenance(true,true,false));assert!(!live_provenance(true,true,true));assert!(!live_provenance(true,false,false));assert!(!live_provenance(false,true,false));}}
+
+#[cfg(test)]mod live_gate_order_tests{use super::*;
+#[test]fn sync_complete_before_connected_is_not_lost(){
+ let r=AtomicBool::new(false);
+ transition_ready(&r,ReadinessEvent::OfflineComplete);
+ transition_ready(&r,ReadinessEvent::Connected);
+ assert!(live_provenance(r.load(Ordering::Acquire),true,false));
+ assert!(!live_provenance(r.load(Ordering::Acquire),true,true));
+ transition_ready(&r,ReadinessEvent::Interrupted);
+ transition_ready(&r,ReadinessEvent::Connected);
+ assert!(!r.load(Ordering::Acquire));
+ transition_ready(&r,ReadinessEvent::OfflineComplete);
+ assert!(r.load(Ordering::Acquire));
+}
+}

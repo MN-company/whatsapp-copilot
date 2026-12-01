@@ -59,9 +59,9 @@ struct Observer { connected:Arc<AtomicBool>, qr:Qr, offers:Offers, store:Arc<Sto
 impl EventHandler for Observer {
     fn handle_event(&self,event:Arc<Event>) {
         match &*event {
-            Event::Connected(_) => { println!("v13: WhatsApp connected"); self.live_ready.store(false,Ordering::Release);autopilot::note_ready(false);self.connected.store(true,Ordering::Release); if let Ok(mut q)=self.qr.lock(){*q=None;} }
+            Event::Connected(_) => { println!("v13: WhatsApp connected"); autopilot::transition_ready(&self.live_ready,autopilot::ReadinessEvent::Connected); self.connected.store(true,Ordering::Release); if let Ok(mut q)=self.qr.lock(){*q=None;} }
             Event::Disconnected(_) | Event::LoggedOut(_) => {
-                println!("v13: WhatsApp disconnected"); self.live_ready.store(false,Ordering::Release);autopilot::note_ready(false);self.connected.store(false,Ordering::Release);
+                println!("v13: WhatsApp disconnected"); autopilot::transition_ready(&self.live_ready,autopilot::ReadinessEvent::Interrupted);self.connected.store(false,Ordering::Release);
                 if let Ok(mut q)=self.qr.lock(){*q=None;}
                 if let Ok(mut o)=self.offers.lock(){o.clear();}
             }
@@ -69,7 +69,7 @@ impl EventHandler for Observer {
                 let job=history::Job{event:event.clone(),own_pn:self.client.pn().map(|j|j.to_string()),own_lid:self.client.lid().map(|j|j.to_string())};
                 if self.history_jobs.try_send(job).is_err(){self.errors.fetch_add(1,Ordering::Relaxed);}
             }
-            Event::OfflineSyncCompleted(_)=>{self.live_ready.store(true,Ordering::Release);autopilot::note_ready(true);println!("v13: offline sync completed; live event gate open");
+            Event::OfflineSyncCompleted(_)=>{autopilot::transition_ready(&self.live_ready,autopilot::ReadinessEvent::OfflineComplete);println!("v13: offline sync completed; live event gate open");
                 let client=self.client.clone();let store=self.store.clone();
                 tokio::spawn(async move{
                     let last=store.dash_setting("contacts_snapshot_at").ok().and_then(|v|v.as_i64()).unwrap_or(0);
@@ -80,10 +80,10 @@ impl EventHandler for Observer {
                     }
                 });
             }
-            Event::OfflineSyncInterrupted(_)=>{self.live_ready.store(false,Ordering::Release);autopilot::note_ready(false);println!("v13: offline sync interrupted; live event gate closed");}
+            Event::OfflineSyncInterrupted(_)=>{autopilot::transition_ready(&self.live_ready,autopilot::ReadinessEvent::Interrupted);println!("v13: offline sync interrupted; live event gate closed");}
             Event::Messages(batch) if autopilot::enabled()||learning::enabled()||organizer::self_enabled()=>{
                 for m in batch.iter(){
-                    if !autopilot::allow_live_event(self.live_ready.load(Ordering::Acquire),matches!(batch.origin,BatchOrigin::Live),m.info.is_offline){continue}
+                    if !autopilot::allow_live_event(self.live_ready.load(Ordering::Acquire)&&self.connected.load(Ordering::Acquire),matches!(batch.origin,BatchOrigin::Live),m.info.is_offline){continue}
                     if m.ephemeral_expiration.unwrap_or(0)>0||m.message.is_view_once()||m.message.is_ephemeral(){continue}
                     let chat=m.info.source.chat.to_string();
                     if m.info.source.is_from_me{

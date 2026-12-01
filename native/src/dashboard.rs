@@ -110,7 +110,7 @@ async fn dispatch(s:Arc<App>,a:Value)->Result<Value>{
             let notices=notifications["records"].as_array().into_iter().flatten().map(|r|{let mut d=r["data"].clone();d["id"]=r["record_id"].clone();d}).collect::<Vec<_>>();
             let backup=super::backup::status(&s.root)?;
             let backup=if backup["verified_copy_present"]==true{json!({"ok":true,"at":backup["created_at"].as_str().and_then(|v|chrono::DateTime::parse_from_rfc3339(v).ok()).map(|v|v.timestamp())})}else{Value::Null};
-            Ok(json!({"whatsapp":s.connected.load(Ordering::Acquire),"paused":s.store.pause()?||!s.writes||!super::autopilot::enabled(),"gemini":s.store.dash_setting("gemini_probe")?,"backup":backup,"contacts":s.store.dash_policies()?,"issues":feed,"notifications":notices,"backend":"native_rust"}))
+            Ok(json!({"whatsapp":s.connected.load(Ordering::Acquire),"paused":s.store.pause()?||!s.writes||!super::autopilot::enabled(),"gemini":s.store.dash_setting("gemini_probe")?,"backup":backup,"contacts":s.store.dash_policies()?,"issues":feed,"notifications":notices,"backend":"native_rust","autopilot":super::autopilot::status()}))
         }
         "notifications_ack"=>{let id=a["id"].as_str().context("notification required")?;rpc(&s,"copilot_save",json!({"kind":"notification","record_id":id,"data":{"state":"read"}})).await}
         "contacts"=>{
