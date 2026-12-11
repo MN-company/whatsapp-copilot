@@ -1,0 +1,28 @@
+{
+  "name": "@mnbrain/bea-client",
+  "version": "0.1.0-alpha.1",
+  "description": "Server-side REST SDK for Bea Gateway",
+  "type": "module",
+  "license": "MIT",
+  "exports": "./bea-client.mjs",
+  "files": [
+    "bea-client.mjs",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test test.mjs"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/MN-company/whatsapp-copilot.git",
+    "directory": "sdk/javascript"
+  },
+  "publishConfig": {
+    "access": "public",
+    "tag": "alpha"
+  }
+}

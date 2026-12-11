@@ -1,0 +1,13 @@
+# Bea REST SDKs
+
+Independent MIT-licensed alpha clients for the V15 REST API. These packages do not contain or connect to a shared server. They require your own compatible V15 installation and scoped integration key. The public V11 backend is not compatible.
+
+| Language | Package name | Alpha version |
+| --- | --- | --- |
+| Python | wacopilot-bea-client | 0.1.0a1 |
+| Node.js | @mnbrain/bea-client | 0.1.0-alpha.1 |
+| Rust | bea-rest-client | 0.1.0-alpha.1 |
+
+Use each language's README and run its tests. The release workflows are manual and publish only the SDK directories, not a server image or user data. The presence of these files does not establish that a registry upload has succeeded.
+
+Client implementation qualified in V15 RC before packaging metadata changes: Python 6 tests, JavaScript 5 tests, Rust 2 tests. Registry jobs must pass their own tests before upload. No automatic retries; reconcile uncertain sends.

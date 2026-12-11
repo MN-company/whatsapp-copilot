@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wacopilot-bea-client"
+version = "0.1.0a1"
+description = "Server-side client for the Bea REST Gateway v1 alpha"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.9"
+dependencies = []
+classifiers = ["Development Status :: 3 - Alpha", "Programming Language :: Python :: 3"]
+
+[project.urls]
+Repository = "https://github.com/MN-company/whatsapp-copilot"
+
+[tool.setuptools]
+py-modules = ["bea_client"]

@@ -1,0 +1,22 @@
+name: Publish Bea Rust alpha
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: crates-io
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.100.0 --profile minimal
+      - run: cargo +1.100.0 test --locked --manifest-path sdk/rust/Cargo.toml
+      - run: cargo +1.100.0 publish --locked --dry-run --manifest-path sdk/rust/Cargo.toml
+      - name: Publish verified crate
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo +1.100.0 publish --locked --manifest-path sdk/rust/Cargo.toml
