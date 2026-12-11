@@ -44,4 +44,4 @@ jobs:
       - name: Publish scoped prerelease
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish dist/*.tgz --ignore-scripts --access public --tag alpha
+        run: npm publish ./dist/*.tgz --ignore-scripts --access public --tag alpha
