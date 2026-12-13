@@ -20,7 +20,7 @@ WaCopilot is a self-hosted personal AI assistant for WhatsApp. It connects a lin
 
 The private native V17 candidate refactors the V16 decision engine around durable per-event request budgets, stage-specific contexts, selective embedding calls, an independent learning queue, incremental style statistics and revision-aware memory checks. The production image drops the experimental model checkpoint; lightweight local classifiers are evaluated without dispatch authority. Provider-reported usage is separated from billing.
 
-Build and real-account acceptance are separate gates. The public source distribution has not yet been cleared by the snapshot secret scan, privacy and licensing review and an isolated self-host test. The public V13 install path and the existing SDK releases remain available; do not install V17 from a private owner's deployment or reuse its credentials. The public reference catalog is historical, not the current native 95-tool contract.
+V17 RC2 has passed 316 native regression tests, the dashboard and SDK regression suites, and the source-snapshot secret scan. A history-free portable source archive has been generated privately. Container qualification, full-history review, licensing/privacy clearance, isolated self-host acceptance and representative real-account acceptance are separate release gates. V17 source is not published here yet. The public V13 install path and the existing SDK releases remain available; do not install V17 from a private owner's deployment or reuse its credentials. The public reference catalog is historical, not the current native 95-tool contract.
 
 ## V16 — Bea Decision Engine (release candidate)
 
