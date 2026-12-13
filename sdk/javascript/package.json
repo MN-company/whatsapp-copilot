@@ -1,6 +1,6 @@
 {
   "name": "@mnbrain/bea-client",
-  "version": "0.1.0-alpha.1",
+  "version": "0.1.0-alpha.2",
   "description": "Server-side REST SDK for Bea Gateway",
   "type": "module",
   "license": "MIT",
