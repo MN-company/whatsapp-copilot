@@ -2,7 +2,7 @@
 
 <img src="https://wacopilot-v13.vercel.app/brand.svg" alt="WaCopilot brand — The Conversation Layer" width="100%">
 
-# WaCopilot · The Conversation Layer
+# Wako Pilot · The Conversation Layer
 
 **Your conversations. Your context. Your rules.**
 
@@ -15,6 +15,17 @@ MIT · Rust · Self-hosted · Adaptive MCP
 WaCopilot is a self-hosted personal AI assistant for WhatsApp. It connects a linked device to an AI agent with persistent context, memory, voice calls, scoped automation, multimedia understanding and iCloud Calendar.
 
 **V13 release candidate:** use the [Rust distribution on release/v13](https://github.com/MN-company/whatsapp-copilot/tree/release/v13). This default branch retains the historical V11 source until the V13 release gate is complete; the commands below deliberately clone the Rust branch. Automated tests are not a substitute for real-account voice, delivery and automation qualification. No proprietary subscription; hosting and AI usage may incur costs.
+
+## V16 — Bea Decision Engine (release candidate)
+
+The next native Rust release integrates Google's Gemini Decisions API directly, using the existing Gemini API key. Multiple closed-set decisions share one request: reply/skip, approved stickers and reactions, style, conversation priority, calendar intent, memory relevance, model routing and quality review.
+
+- Explicit owner feedback informs subsequent decisions; new memories remain review-only, with duplicate and contradiction checks.
+- Voice expert routing and call summaries use decision checks; media routing currently uses authorized transcriptions and descriptions.
+- Guardian provides advisory recovery decisions; request, question and reported token counts are tracked separately.
+- Authorization, privacy, authentication and outbound dispatch stay deterministic. No second AI provider is required.
+
+**Distribution status:** V16 is a release candidate undergoing build and live API qualification. This public repository does not yet contain a verified V16 source distribution. The existing public V13 branch remains available below. No private WhatsApp sessions, deployment credentials, database or personal training data are published.
 
 ## Get started
 
