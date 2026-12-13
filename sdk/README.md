@@ -13,3 +13,5 @@ Use each language's README and run its tests. The release workflows are manual a
 Client implementation qualified in V15 RC before packaging metadata changes: Python 6 tests, JavaScript 5 tests, Rust 2 tests. Registry jobs must pass their own tests before upload. No automatic retries; reconcile uncertain sends.
 
 Alpha.2 updates release metadata and documentation for the V16 Decision Engine candidate; client code and REST v1 contracts are unchanged from alpha.1. V16 end-to-end compatibility remains subject to deployment qualification. Registry availability must be verified independently.
+
+V17 changes the private native implementation, not REST v1 request schemas. Alpha.2 remains the current SDK release; full V17 live compatibility is not yet asserted.

@@ -16,6 +16,12 @@ WaCopilot is a self-hosted personal AI assistant for WhatsApp. It connects a lin
 
 **V13 release candidate:** use the [Rust distribution on release/v13](https://github.com/MN-company/whatsapp-copilot/tree/release/v13). This default branch retains the historical V11 source until the V13 release gate is complete; the commands below deliberately clone the Rust branch. Automated tests are not a substitute for real-account voice, delivery and automation qualification. No proprietary subscription; hosting and AI usage may incur costs.
 
+## V17 — Local-first architecture (release candidate)
+
+The private native V17 candidate refactors the V16 decision engine around durable per-event request budgets, stage-specific contexts, selective embedding calls, an independent learning queue, incremental style statistics and revision-aware memory checks. The production image drops the experimental model checkpoint; lightweight local classifiers are evaluated without dispatch authority. Provider-reported usage is separated from billing.
+
+Build and real-account acceptance are separate gates. The public source distribution has not yet been cleared by the snapshot secret scan, privacy and licensing review and an isolated self-host test. The public V13 install path and the existing SDK releases remain available; do not install V17 from a private owner's deployment or reuse its credentials. The public reference catalog is historical, not the current native 95-tool contract.
+
 ## V16 — Bea Decision Engine (release candidate)
 
 The next native Rust release integrates Google's Gemini Decisions API directly, using the existing Gemini API key. Multiple closed-set decisions share one request: reply/skip, approved stickers and reactions, style, conversation priority, calendar intent, memory relevance, model routing and quality review.
@@ -25,7 +31,7 @@ The next native Rust release integrates Google's Gemini Decisions API directly, 
 - Guardian provides advisory recovery decisions; request, question and reported token counts are tracked separately.
 - Authorization, privacy, authentication and outbound dispatch stay deterministic. No second AI provider is required.
 
-**Distribution status:** V16 is a release candidate undergoing build and live API qualification. This public repository does not yet contain a verified V16 source distribution. The existing public V13 branch remains available below. No private WhatsApp sessions, deployment credentials, database or personal training data are published.
+**Distribution status:** V16 is the previous private native release candidate. Build and live API startup qualification passed; representative end-to-end acceptance and distribution remain separate gates. This public repository does not yet contain a verified V16 source distribution. The existing public V13 branch remains available below. No private WhatsApp sessions, deployment credentials, database or personal training data are published.
 
 ## Get started
 

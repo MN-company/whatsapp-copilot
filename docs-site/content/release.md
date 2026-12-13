@@ -1,5 +1,11 @@
 # Release notes — Wako Pilot
 
+## V17.0.0-rc.1 — Local-first architecture
+
+The private native candidate introduces shared persisted event request budgets, stage-specific contexts, selective retrieval, independent learning, revision-aware style and memory work, and provider token observations. The runtime excludes the experimental training checkpoint. Lightweight local classifiers remain advisory candidates. Authorization and dispatch checks are unchanged.
+
+The release targets lower cost and latency without quality loss; measured paired real-account results are required before asserting those savings. The adaptive debounce is opt-in. The public source distribution and install path are not yet qualified. This documentation continues to publish the historical reference tool catalog, not the native V17 schema.
+
 ## V16.0.0-rc.1 — Bea Decision Engine
 
 Release candidate, December 2026. The native backend integrates Google's Gemini Decisions API with direct authentication and a synthetic startup capability check. Batched questions cover conversation routing, approved reactions and stickers, calendar intent, style, memory relevance, quality, owner attention and model selection. Explicit feedback informs later decisions. Memory conflicts are flagged for human review, never automatically merged. Voice expert routing and call summaries use decision checks. Media routing currently relies on authorized interpretations and transcripts.
