@@ -72,5 +72,22 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - run: |
-          docker run --rm --network none -v "$PWD:/repo:ro" ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f git --redact=100 --no-banner --log-opts="--all --full-history" /repo
-          docker run --rm -v "$PWD:/repo:ro" aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 fs --scanners vuln --pkg-types library --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --no-progress /repo
+          report="$(mktemp -d)"
+          chmod 777 "$report"
+          trap 'rm -rf "$report"' EXIT
+          status=0
+          docker run --rm --network none -v "$PWD:/repo:ro" -v "$report:/report" ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f git --redact=100 --no-banner --log-opts="--all --full-history" --report-format json --report-path /report/history.json /repo || status=$?
+          if test -f "$report/history.json"; then
+            python3 -c 'import json,sys; print(json.dumps([{k:r.get(k) for k in ("RuleID","File","Commit","StartLine")} for r in json.load(open(sys.argv[1])) or []],indent=2))' "$report/history.json"
+          fi
+          exit "$status"
+      - name: Current tracked source only
+        if: always()
+        run: |
+          snapshot="$(mktemp -d)"
+          trap 'rm -rf "$snapshot"' EXIT
+          git archive HEAD | tar -x -C "$snapshot"
+          docker run --rm --network none -v "$snapshot:/snapshot:ro" ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f dir --redact=100 --no-banner /snapshot
+      - name: Dependency audit
+        if: always()
+        run: docker run --rm -v "$PWD:/repo:ro" aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 fs --scanners vuln --pkg-types library --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --no-progress /repo
