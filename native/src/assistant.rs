@@ -204,7 +204,6 @@ impl Store{
             Ok(p)
         });
         drop(c);
-        if result.is_ok(){crate::personal_decision::invalidate();}
         result
     }
 }

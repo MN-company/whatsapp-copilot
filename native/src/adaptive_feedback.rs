@@ -93,7 +93,6 @@ pub fn save(st:&Store,chat:&str,mid:&str,revision:i64,label:&str)->Result<Value>
         Ok(json!({"recorded":label!="remove","removed":label=="remove","policy_changed":false,"message_sent":false}))
     });
     drop(c);
-    if result.is_ok(){crate::personal_decision::invalidate();}
     result
 }
 /// Explicit, revision-bound corrections become few-shot decision evidence.
@@ -126,8 +125,8 @@ pub async fn run(s:std::sync::Arc<crate::App>){
         if !s.guardian.maintenance_allowed(){tokio::time::sleep(s.guardian.finish("adaptive_feedback",Outcome::Skipped)).await;continue}
         let st=s.store.clone();
         let result=tokio::task::spawn_blocking(move||{
-            if !crate::system1::enabled()||st.pause()?{return Ok::<_,anyhow::Error>(None)}
-            evaluate(&st).map(Some)
+            if st.pause()?{return Ok::<_,anyhow::Error>(None)}
+            owner_outcome_report(&st).map(Some)
         }).await;
         let (snapshot,outcome)=match result{
             Ok(Ok(Some(mut v)))=>{v["state"]=json!("evaluated");v["checked_at"]=json!(chrono::Utc::now().to_rfc3339());(v,Outcome::Healthy)},
@@ -179,4 +178,32 @@ pub async fn run(s:std::sync::Arc<crate::App>){
     save(&st,chat,"a",t,"remove").unwrap();
     assert_eq!(label_counts(&st).unwrap()["explicit_owner_labels"],0);
  }
+}
+
+fn outcome_index(state:&str)->Option<usize>{match state{"accepted"|"draft_ready"=>Some(0),"skipped"=>Some(1),"needs_owner"=>Some(2),_=>None}}
+fn expected_index(label:&str,actual:usize)->Option<usize>{match label{"correct"=>Some(actual),"should_reply"=>Some(0),"should_skip"=>Some(1),"should_review"=>Some(2),_=>None}}
+fn outcome_metrics(matrix:[[u64;3];3])->Value{
+ let n: u64=matrix.iter().flatten().sum();let correct:u64=(0..3).map(|i|matrix[i][i]).sum();
+ let per_class=(0..3).map(|i|{let support:u64=matrix[i].iter().sum();let predicted:u64=(0..3).map(|j|matrix[j][i]).sum();let f1=(support+predicted>0).then(||2.0*matrix[i][i] as f64/(support+predicted) as f64);json!({"label":(["reply","skip","review"][i]),"support":support,"predicted":predicted,"f1":f1})}).collect::<Vec<_>>();
+ let covered=per_class.iter().all(|v|v["support"].as_u64().unwrap_or(0)>0);
+ let macro_f1=covered.then(||per_class.iter().map(|v|v["f1"].as_f64().unwrap_or(0.0)).sum::<f64>()/3.0);
+ json!({"samples":n,"correct":correct,"accuracy":(n>0).then(||correct as f64/n as f64),"macro_f1":macro_f1,"matrix_expected_rows_actual_columns":matrix,"per_class":per_class,"all_classes_represented":covered,"false_skips":matrix[0][1]+matrix[2][1],"scope":"explicit_owner_feedback_on_observed_outcomes","ground_truth":"owner_reported","representative_holdout":false,"independent_benchmark_passed":false,"local_training":false,"target_samples":200})
+}
+pub(crate) fn owner_outcome_report(st:&Store)->Result<Value>{
+ #[derive(QueryableByName)]struct Reviewed{#[diesel(sql_type=Text)]label:String,#[diesel(sql_type=Text)]state:String,#[diesel(sql_type=Text)]policy:String,#[diesel(sql_type=BigInt)]at_ms:i64}
+ let mut c=st.read()?;
+ let rows=sql_query("SELECT f.label,e.state,p.payload AS policy,CASE WHEN CAST(m.timestamp AS INTEGER)<100000000000 THEN CAST(m.timestamp AS INTEGER)*1000 ELSE CAST(m.timestamp AS INTEGER) END AS at_ms FROM decision_owner_feedback f JOIN auto_reply_events e ON e.chat=f.chat AND e.message_id=f.mid AND e.updated_ms=f.event_updated_ms JOIN messages m ON m.chat=f.chat AND m.id=f.mid JOIN conversation_policies p ON p.chat=f.chat WHERE m.own=0 AND json_extract(p.payload,'$.confirmed_by_user')=1 AND json_extract(p.payload,'$.learn_persona')=1 AND COALESCE(json_extract(p.payload,'$.paused'),1)=0 AND COALESCE(json_extract(p.payload,'$.legacy_review_required'),0)=0 ORDER BY f.updated_ms DESC LIMIT 4096").load::<Reviewed>(&mut *c)?;
+ let mut matrix=[[0u64;3];3];let now=chrono::Utc::now().timestamp_millis();
+ for r in rows{
+  let p:Value=serde_json::from_str(&r.policy)?;
+  if !p["activated_ms"].as_i64().is_some_and(|t|r.at_ms>t)||r.at_ms>now||!crate::policy_window::allows(&p["active_window"],r.at_ms){continue}
+  if !p["expires_at"].is_null()&&!p["expires_at"].as_str().and_then(|v|chrono::DateTime::parse_from_rfc3339(v).ok()).is_some_and(|d|d.timestamp_millis()>now){continue}
+  if let Some(actual)=outcome_index(&r.state){if let Some(expected)=expected_index(&r.label,actual){matrix[expected][actual]+=1;}}
+ }
+ Ok(outcome_metrics(matrix))
+}
+#[cfg(test)]mod v17_outcome_metrics_tests{
+ use super::*;
+ #[test]fn no_samples_and_missing_classes_are_not_a_pass(){let r=outcome_metrics([[0;3];3]);assert!(r["accuracy"].is_null());assert!(r["macro_f1"].is_null());assert_eq!(r["independent_benchmark_passed"],false);let r=outcome_metrics([[200,0,0],[0,0,0],[0,0,0]]);assert_eq!(r["accuracy"],1.0);assert!(r["macro_f1"].is_null());}
+ #[test]fn reviewed_outcome_confusion_and_false_skip(){let r=outcome_metrics([[80,10,10],[0,50,0],[0,5,45]]);assert_eq!(r["samples"],200);assert_eq!(r["correct"],175);assert_eq!(r["accuracy"],0.875);assert_eq!(r["false_skips"],15);assert_eq!(r["independent_benchmark_passed"],false);assert_eq!(expected_index("should_reply",1),Some(0));assert_eq!(expected_index("correct",2),Some(2));assert_eq!(outcome_index("unknown_no_retry"),None);}
 }

@@ -12,7 +12,7 @@ impl Histogram{
     pub fn value(&self)->Value{
         let n=self.count.load(Ordering::Relaxed);
         let percentile=|p:u64|->Option<u64>{if n==0{return None}let target=n.saturating_mul(p).div_ceil(100);let mut sum=0;for(i,b)in self.buckets.iter().enumerate(){sum+=b.load(Ordering::Relaxed);if sum>=target{return Some(LIMITS.get(i).copied().unwrap_or_else(||self.max.load(Ordering::Relaxed)))}}None};
-        json!({"samples":n,"p50_us_upper":percentile(50),"p95_us_upper":percentile(95),"mean_us":if n>0{Some(self.sum.load(Ordering::Relaxed)/n)}else{None},"max_us":if n>0{Some(self.max.load(Ordering::Relaxed))}else{None},"scope":"current_process_histogram"})
+        json!({"samples":n,"p50_us_upper":percentile(50),"p95_us_upper":percentile(95),"p99_us_upper":percentile(99),"mean_us":if n>0{Some(self.sum.load(Ordering::Relaxed)/n)}else{None},"max_us":if n>0{Some(self.max.load(Ordering::Relaxed))}else{None},"scope":"current_process_histogram"})
     }
 }
 pub static WRITE_WAIT:Histogram=Histogram::new();

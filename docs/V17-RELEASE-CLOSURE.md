@@ -17,3 +17,7 @@ Release candidate. No local learned models are used at runtime; Gemini supplies 
 | Recovery | Independent installation and verified encrypted restore |
 
 Synthetic cases are useful for deterministic behavior, not a substitute for real-account acceptance. Remote WhatsApp history may be incomplete. Never send or call a real contact merely to test without their consent.
+
+## Current candidate consolidation
+
+The shared native source revision has passed 335 backend Rust tests, including exact-chat source invalidation, bounded dense history selection, persisted provider latency histograms and explicit-feedback metrics. The legacy local inference workers are no longer started. No outbound authorization or budget change is introduced. Full historical coverage, real-account acceptance, independently reviewed semantic quality and the 24-hour soak remain open. The public source keeps its installation-specific notification links and documentation.

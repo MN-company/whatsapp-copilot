@@ -15,6 +15,8 @@ fn event_limit()->i64{std::env::var("V17_EVENT_REQUESTS").ok().and_then(|v|v.par
 pub fn init(c:&mut diesel::SqliteConnection)->Result<()>{
  sql_query("CREATE TABLE IF NOT EXISTS v17_event_budget(event_key TEXT PRIMARY KEY,requests INTEGER NOT NULL,updated_ms INTEGER NOT NULL)").execute(c)?;
  sql_query("CREATE TABLE IF NOT EXISTS v17_provider_meter(day TEXT NOT NULL,model TEXT NOT NULL,kind TEXT NOT NULL,requests INTEGER NOT NULL,known INTEGER NOT NULL,input_tokens INTEGER NOT NULL,output_tokens INTEGER NOT NULL,thinking_tokens INTEGER NOT NULL,cached_tokens INTEGER NOT NULL,latency_ms INTEGER NOT NULL,PRIMARY KEY(day,model,kind))").execute(c)?;
+ sql_query("CREATE TABLE IF NOT EXISTS v17_provider_latency(day TEXT NOT NULL,kind TEXT NOT NULL,model TEXT NOT NULL,bucket_ms INTEGER NOT NULL,n INTEGER NOT NULL,PRIMARY KEY(day,kind,model,bucket_ms))").execute(c)?;
+ sql_query("DELETE FROM v17_provider_latency WHERE day<date('now','-30 days')").execute(c)?;
  sql_query("CREATE INDEX IF NOT EXISTS v17_event_budget_expiry ON v17_event_budget(updated_ms)").execute(c)?;
  sql_query("DELETE FROM v17_event_budget WHERE updated_ms<CAST(unixepoch()*1000 AS INTEGER)-604800000").execute(c)?;Ok(())
 }
@@ -36,6 +38,17 @@ pub fn record(st:&Store,model:&str,kind:&str,response:Option<&Value>,latency_ms:
  let Ok(mut c)=st.0.lock()else{return};
  let _=sql_query("INSERT INTO v17_provider_meter(day,model,kind,requests,known,input_tokens,output_tokens,thinking_tokens,cached_tokens,latency_ms) VALUES(date('now'),?,?,1,?,?,?,?,?,?) ON CONFLICT(day,model,kind) DO UPDATE SET requests=requests+1,known=known+excluded.known,input_tokens=input_tokens+excluded.input_tokens,output_tokens=output_tokens+excluded.output_tokens,thinking_tokens=thinking_tokens+excluded.thinking_tokens,cached_tokens=cached_tokens+excluded.cached_tokens,latency_ms=latency_ms+excluded.latency_ms")
  .bind::<Text,_>(model).bind::<Text,_>(kind).bind::<BigInt,_>(if t.known{1i64}else{0}).bind::<BigInt,_>(t.input).bind::<BigInt,_>(t.output).bind::<BigInt,_>(t.thinking).bind::<BigInt,_>(t.cached).bind::<BigInt,_>(latency_ms.min(i64::MAX as u64)as i64).execute(&mut *c);
+ let _=sql_query("INSERT INTO v17_provider_latency(day,kind,model,bucket_ms,n) VALUES(date('now'),?,?,?,1) ON CONFLICT(day,kind,model,bucket_ms) DO UPDATE SET n=n+1").bind::<Text,_>(kind).bind::<Text,_>(model).bind::<BigInt,_>(latency_bucket(latency_ms)).execute(&mut *c);
+
+}
+const LATENCY_BUCKETS:[i64;14]=[25,50,100,200,300,500,750,1000,1500,2500,5000,10000,30000,120000];
+fn latency_bucket(ms:u64)->i64{LATENCY_BUCKETS.iter().copied().find(|&b|ms<=b as u64).unwrap_or(i64::MAX)}
+fn quantile(rows:&[(i64,i64)],p:i64)->Option<i64>{let total=rows.iter().map(|r|r.1).sum::<i64>();if total==0{return None}let target=(total*p+99)/100;let mut seen=0;for &(bucket,n) in rows{seen+=n;if seen>=target{return (bucket!=i64::MAX).then_some(bucket)}}None}
+fn latency_status(st:&Store)->Result<Value>{
+ #[derive(QueryableByName)]struct Row{#[diesel(sql_type=Text)]kind:String,#[diesel(sql_type=Text)]model:String,#[diesel(sql_type=BigInt)]bucket_ms:i64,#[diesel(sql_type=BigInt)]n:i64}
+ let mut c=st.read()?;let rows=sql_query("SELECT kind,model,bucket_ms,SUM(n) AS n FROM v17_provider_latency WHERE day>=date('now','-29 days') GROUP BY kind,model,bucket_ms ORDER BY kind,model,bucket_ms").load::<Row>(&mut *c)?;
+ let mut groups=std::collections::BTreeMap::<(String,String),Vec<(i64,i64)>>::new();for r in rows{groups.entry((r.kind,r.model)).or_default().push((r.bucket_ms,r.n));}
+ Ok(json!({"scope":"persisted_provider_http_completions_since_histogram_migration","window_days":30,"by_kind_model":groups.into_iter().map(|((kind,model),rows)|json!({"kind":kind,"model":model,"samples":rows.iter().map(|r|r.1).sum::<i64>(),"p50_ms_upper":quantile(&rows,50),"p95_ms_upper":quantile(&rows,95),"p99_ms_upper":quantile(&rows,99),"over_120s":rows.iter().filter(|r|r.0==i64::MAX).map(|r|r.1).sum::<i64>()})).collect::<Vec<_>>()}))
 }
 fn meter_status(st:&Store)->Result<Value>{
  #[derive(QueryableByName)]struct Row{#[diesel(sql_type=Text)]model:String,#[diesel(sql_type=Text)]kind:String,#[diesel(sql_type=BigInt)]requests:i64,#[diesel(sql_type=BigInt)]known:i64,#[diesel(sql_type=BigInt)]input_tokens:i64,#[diesel(sql_type=BigInt)]output_tokens:i64,#[diesel(sql_type=BigInt)]thinking_tokens:i64,#[diesel(sql_type=BigInt)]cached_tokens:i64,#[diesel(sql_type=BigInt)]latency_ms:i64}
@@ -73,7 +86,7 @@ impl Store{
         drop(c);
         let decisions=crate::gemini_decisions::usage(self).unwrap_or(Value::Null);
         let metering=meter_status(self).unwrap_or(Value::Null);
-        Ok(json!({"day_utc":day,"reserved_provider_requests":requests,"daily_limit":daily_limit(),"interactive_reserve_requests":daily_limit()-maintenance_limit(daily_limit()),"maintenance_admission_remaining":(maintenance_limit(daily_limit())-requests).max(0),"requests_by_kind":by_kind,"decision_api":decisions,"provider_meter":metering,"cached_memory_vectors":vectors,"vector_bytes":vectors*768*4,"actual_billing_verified":false}))
+        Ok(json!({"day_utc":day,"reserved_provider_requests":requests,"daily_limit":daily_limit(),"interactive_reserve_requests":daily_limit()-maintenance_limit(daily_limit()),"maintenance_admission_remaining":(maintenance_limit(daily_limit())-requests).max(0),"requests_by_kind":by_kind,"decision_api":decisions,"provider_meter":metering,"provider_latency":latency_status(self).unwrap_or(Value::Null),"cached_memory_vectors":vectors,"vector_bytes":vectors*768*4,"actual_billing_verified":false}))
     }
 }
 #[cfg(test)]mod interactive_budget_tests{use super::*;
@@ -82,4 +95,8 @@ impl Store{
 #[cfg(test)]mod v17_tests{use super::*;
  #[test]fn usage_distinguishes_thinking_cache_and_unknown(){let t=tokens(&json!({"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":20,"thoughtsTokenCount":30,"cachedContentTokenCount":5,"totalTokenCount":150}}));assert_eq!(t,Tokens{input:100,output:20,thinking:30,cached:5,known:true});assert!(!tokens(&json!({})).known);}
  #[tokio::test]async fn event_reservation_survives_multiple_stages(){let s=Store::open(std::path::Path::new(":memory:")).unwrap();event_scope("fixture","id",async{let mut c=s.0.lock().unwrap();reserve_event(&mut c,event_limit()).unwrap();assert!(reserve_event(&mut c,1).is_err());}).await;event_scope("fixture","id",async{let mut c=s.0.lock().unwrap();assert!(reserve_event(&mut c,1).is_err());}).await;event_scope("fixture","new",async{let mut c=s.0.lock().unwrap();assert!(reserve_event(&mut c,1).is_ok());}).await;}
+}
+
+#[cfg(test)]mod v17_latency_tests{use super::*;
+ #[test]fn persisted_percentiles_survive_reopen(){let dir=tempfile::tempdir().unwrap();let path=dir.path().join("meter.sqlite");{let st=Store::open(&path).unwrap();for i in 0..100{record(&st,"fixture","autopilot",None,if i<95{300}else{2000});}}let st=Store::open(&path).unwrap();let r=latency_status(&st).unwrap();assert_eq!(r["by_kind_model"][0]["samples"],100);assert_eq!(r["by_kind_model"][0]["p50_ms_upper"],300);assert_eq!(r["by_kind_model"][0]["p95_ms_upper"],300);assert_eq!(r["by_kind_model"][0]["p99_ms_upper"],2500);assert!(quantile(&[(i64::MAX,1)],99).is_none());}
 }

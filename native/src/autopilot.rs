@@ -209,15 +209,6 @@ async fn choose(s:&App,client:&reqwest::Client,p:&Value,ctx:&Value,media:&Value,
     let latest=ctx["messages"][0]["content"].as_str().unwrap_or("");
     let latest=media.as_array().into_iter().flatten().find(|r|r["message_id"]==ctx["reply_to"]&&usable_voice(r)).and_then(|r|r["interpretation"].as_str()).unwrap_or(latest);
     let calendar_allowed=(!group||p["group_calendar"]==true)&&(p["mode"]=="draft"||p["allow_freeform"]==true);
-    // Local Bea advice is explicitly opt-in, only evidence; no bypass or dispatch authority.
-    if !group&&calendar_allowed&&super::bea_micro::enabled(){
-        let local=super::bea_micro::advice(latest,ctx["messages"][0]["media_type"].as_str().unwrap_or(""));
-        if !local.is_null(){evidence["bea_micro_advice"]=local;}
-    }
-    if !group&&calendar_allowed&&super::bea_context::enabled(){
-        let contextual=super::bea_context::advice(ctx,simulation);
-        if !contextual.is_null(){evidence["bea_context_advice"]=contextual;}
-    }
     let mut agenda=if calendar_allowed&&(!super::gemini_decisions::enabled()||explicit_model.is_some()){if let Some(period)=super::calendar::agenda_period(latest){Some(tokio::time::timeout(Duration::from_secs(8),super::calendar::agenda_summary(&s.calendar,period)).await.unwrap_or_else(|_|json!({"verified":false,"period":period,"detail_level":"none"})))}else{None}}else{None};
     if let Some(v)=&agenda{evidence["verified_day_summary"]=super::calendar::reply_day(v,group);}
     evidence["local_date"]=json!(chrono::Utc::now().with_timezone(&chrono_tz::Europe::Rome).date_naive().to_string());
@@ -578,8 +569,6 @@ async fn process(s:&Arc<App>,client:&reqwest::Client,j:&Job)->Result<()>{
     if s.store.owner_hold(&j.chat)?>now(){return finish("skipped","owner_active")}
     let media_type=ctx["messages"][0]["media_type"].as_str().unwrap_or("");
     let content=ctx["messages"][0]["content"].as_str().unwrap_or("");
-    // Advisory counters only: the v14 decision path remains authoritative.
-    let shadow_prediction=super::system1::observe(content,media_type);
     if media_type=="sticker"||(media_type.is_empty()&&emoji_only(content)){return finish("skipped","no_response_needed")}
     let has_media=super::documents::attachment_type(media_type);
     let activation=p["activated_ms"].as_i64().unwrap_or(i64::MAX);
@@ -654,9 +643,6 @@ async fn process(s:&Arc<App>,client:&reqwest::Client,j:&Job)->Result<()>{
             effective_context=fresh;
         }
         if s.store.owner_hold(&j.chat)?>now(){return finish("skipped","owner_active")}
-        // Nonblocking shadow sample: never change the production decision.
-        super::system1::compare(shadow_prediction,&decision);
-        super::personal_decision::compare_live(&p,content,media_type,&decision);
         if matches!(decision["decision"].as_str(),Some("skip"|"needs_owner")){s.store.auto_finish(j,if decision["decision"]=="needs_owner"{"needs_owner"}else{"skipped"},"","",decision_reason(&decision))?;return Ok(())}
         let reply=decision["reply"].as_str().context("missing reply")?;
         let fp=effective_context["context_fingerprint"].as_str().context("missing context")?;

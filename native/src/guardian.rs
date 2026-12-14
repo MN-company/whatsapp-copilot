@@ -104,9 +104,7 @@ impl Guardian {
         let now = Instant::now();
         let workers = [
             ("runtime", Spec { normal_secs: 30, max_run_secs: 30, local_retry: false }),
-            ("system1_metrics", Spec { normal_secs: 30, max_run_secs: 30, local_retry: true }),
             ("adaptive_feedback", Spec { normal_secs: 300, max_run_secs: 60, local_retry: true }),
-            ("decision_training", Spec { normal_secs: 1800, max_run_secs: 120, local_retry: true }),
             ("memory_consolidation", Spec { normal_secs: 1800, max_run_secs: 120, local_retry: true }),
             ("memory_backfill", Spec { normal_secs: 900, max_run_secs: 120, local_retry: true }),
             ("learning_queue", Spec { normal_secs: 15, max_run_secs: 90, local_retry: true }),

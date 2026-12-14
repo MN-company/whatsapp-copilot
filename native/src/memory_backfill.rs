@@ -7,6 +7,7 @@ use serde_json::{Value,json};
 use std::sync::{Arc,Mutex,atomic::Ordering};
 const BATCH:i64=80;
 const NEW_BATCH:usize=60;
+const DENSE_NEW_BATCH:usize=120;
 const CONTEXT_BATCH:usize=20;
 const MAX_INPUT_BYTES:usize=24_000;
 const PATTERN_GAP_MS:i64=30*60_000;
@@ -43,6 +44,15 @@ pub fn init(c:&mut diesel::SqliteConnection)->Result<()>{
  // A real source revision invalidates the processed cursor, but ordinary duplicate ingestion does not.
  sql_query("CREATE TRIGGER IF NOT EXISTS v17_memory_seen_revision AFTER UPDATE ON messages WHEN OLD.text IS NOT NEW.text OR OLD.sender IS NOT NEW.sender OR OLD.own IS NOT NEW.own OR OLD.timestamp IS NOT NEW.timestamp OR OLD.chat IS NOT NEW.chat OR OLD.id IS NOT NEW.id BEGIN DELETE FROM memory_gemini_seen WHERE chat=OLD.chat AND mid=OLD.id; DELETE FROM memory_gemini_seen WHERE chat=NEW.chat AND mid=NEW.id; END").execute(c)?;
  sql_query("CREATE TRIGGER IF NOT EXISTS v17_memory_seen_delete AFTER DELETE ON messages BEGIN DELETE FROM memory_gemini_seen WHERE chat=OLD.chat AND mid=OLD.id; END").execute(c)?;
+ // Invalidate derived memories as well as cursors when original evidence changes.
+ // Do not touch manual records, other chats, or any outbound conversation policy.
+ let match_source="kind='memory' AND chat=OLD.chat AND json_valid(payload) AND json_extract(payload,'$.origin')='v15_gemini_relationship_review' AND json_extract(payload,'$.status')='active' AND (json_extract(payload,'$.source_message_id')=OLD.id OR EXISTS(SELECT 1 FROM json_each(payload,'$.sources') s WHERE json_extract(s.value,'$.chat_jid')=OLD.chat AND json_extract(s.value,'$.message_id')=OLD.id))";
+ let revised="json_set(payload,'$.status','retracted','$.shareable',json('false'),'$.confirmed_by_user',json('false'),'$.allowed_chat_jids',json('[]'),'$.source_invalidated',json('true'))";
+ let stamp="MAX(updated_ms+1,CAST(unixepoch()*1000 AS INTEGER))";
+ let body=format!("INSERT INTO record_versions(kind,id,payload,created_ms) SELECT kind,id,{revised},{stamp} FROM records WHERE {match_source}; INSERT INTO activity(kind,record_id,state,created_ms) SELECT kind,id,'source_invalidated',{stamp} FROM records WHERE {match_source}; DELETE FROM memory_vectors WHERE kind='memory' AND id IN(SELECT id FROM records WHERE {match_source}); UPDATE records SET payload={revised},updated_ms={stamp} WHERE {match_source};");
+ sql_query(format!("CREATE TRIGGER IF NOT EXISTS v17_memory_record_revision AFTER UPDATE ON messages WHEN OLD.text IS NOT NEW.text OR OLD.sender IS NOT NEW.sender OR OLD.own IS NOT NEW.own OR OLD.timestamp IS NOT NEW.timestamp OR OLD.chat IS NOT NEW.chat OR OLD.id IS NOT NEW.id BEGIN {body} END")).execute(c)?;
+ sql_query(format!("CREATE TRIGGER IF NOT EXISTS v17_memory_record_delete AFTER DELETE ON messages BEGIN {body} END")).execute(c)?;
+
  Ok(())
 }
 #[derive(QueryableByName)]struct Count{#[diesel(sql_type=BigInt)]n:i64}
@@ -119,7 +129,8 @@ fn batch_window_mode(st:&Store,now:i64,window:i64,full:bool)->Result<Vec<Row>>{
 fn batch_window_ranked(st:&Store,now:i64,window:i64,full:bool,dense:bool)->Result<Vec<Row>>{
  let eligible_sql=eligible_sql(full);
  // Dense backlog turns save request budget; alternating ordinary turns retain fairness.
- let rank=if dense{"CASE WHEN h.n>=8 THEN 0 ELSE 1 END, COALESCE(s.last_attempt_ms,0), h.n DESC,"}else{"COALESCE(s.last_attempt_ms,0),"};
+ let new_limit=if full&&dense{DENSE_NEW_BATCH}else{NEW_BATCH};
+ let rank=if dense{"CASE WHEN h.n>=60 THEN 0 WHEN h.n>=8 THEN 1 ELSE 2 END, COALESCE(s.last_attempt_ms,0), h.n DESC,"}else{"COALESCE(s.last_attempt_ms,0),"};
  let only:Option<&str>=None;
  let heads={
   let mut c=st.read()?;
@@ -146,7 +157,7 @@ fn batch_window_ranked(st:&Store,now:i64,window:i64,full:bool,dense:bool)->Resul
    let size=r.content.chars().take(1200).map(char::len_utf8).sum::<usize>()+128;
    if !selected.is_empty()&&bytes.saturating_add(size)>MAX_INPUT_BYTES*3/4{break}
    bytes+=size;selected.push(r);
-   if selected.len()>=NEW_BATCH{break}
+   if selected.len()>=new_limit{break}
   }
   if !selected.is_empty(){chat=Some(head.chat);policy=p;break}
  }
@@ -173,7 +184,7 @@ fn batch_window_ranked(st:&Store,now:i64,window:i64,full:bool,dense:bool)->Resul
    let size=row.content.chars().take(1200).map(char::len_utf8).sum::<usize>()+128;
    if bytes.saturating_add(size)>MAX_INPUT_BYTES{continue}
    bytes+=size;selected.push(row);added+=1;
-   if added>=CONTEXT_BATCH||selected.len()>=BATCH as usize{break}
+   if added>=CONTEXT_BATCH||selected.len()>=new_limit+CONTEXT_BATCH{break}
   }
  }
  selected.sort_by(|a,b|a.source_ms.cmp(&b.source_ms).then(a.mid.cmp(&b.mid)));
@@ -381,8 +392,8 @@ fn commit_mode(st:&Store,rows:&[Row],policy:&Value,proposals:&[Proposal],now:i64
   ensure!(paused==0,"memory_policy_changed");
   // Check that the exact original evidence still exists unchanged.
   for r in rows{
-   let n=sql_query("SELECT COUNT(*) AS n FROM messages WHERE chat=? AND id=? AND text=? AND own=? AND sender=?")
-    .bind::<Text,_>(chat).bind::<Text,_>(&r.mid).bind::<Text,_>(&r.content).bind::<Integer,_>(r.own).bind::<Text,_>(&r.sender).get_result::<Count>(c)?.n;
+   let n=sql_query("SELECT COUNT(*) AS n FROM messages WHERE chat=? AND id=? AND text=? AND own=? AND sender=? AND (CASE WHEN CAST(timestamp AS INTEGER)<100000000000 THEN CAST(timestamp AS INTEGER)*1000 ELSE CAST(timestamp AS INTEGER) END)=?")
+    .bind::<Text,_>(chat).bind::<Text,_>(&r.mid).bind::<Text,_>(&r.content).bind::<Integer,_>(r.own).bind::<Text,_>(&r.sender).bind::<BigInt,_>(r.source_ms).get_result::<Count>(c)?.n;
    ensure!(n==1,"memory_source_changed");
   }
   let mut made=0;let room=max_pending(full).saturating_sub(pending(c)?).min(chat_pending_limit(full).saturating_sub(pending_chat(c,chat)?));
@@ -399,7 +410,7 @@ fn commit_mode(st:&Store,rows:&[Row],policy:&Value,proposals:&[Proposal],now:i64
     "confirmed_by_user":false,"shareable":false,"status":"active","acquisition_scope":history_scope(full),"decision_conflict_review":p.decision_conflict});
    crate::workspace::normalize(c,"memory",&mut data)?;
    let payload=data.to_string();
-   let n=sql_query("INSERT OR IGNORE INTO records(kind,id,chat,payload,updated_ms) VALUES('memory',?,?,?,?)")
+   let n=sql_query("INSERT INTO records(kind,id,chat,payload,updated_ms) VALUES('memory',?,?,?,?) ON CONFLICT(kind,id) DO UPDATE SET payload=excluded.payload,updated_ms=MAX(records.updated_ms+1,excluded.updated_ms) WHERE records.chat=excluded.chat AND json_extract(records.payload,'$.source_invalidated')=1 AND json_extract(records.payload,'$.status')='retracted'")
     .bind::<Text,_>(&id).bind::<Text,_>(chat).bind::<Text,_>(&payload).bind::<BigInt,_>(now).execute(c)?;
    if n==1{
     sql_query("INSERT INTO record_versions(kind,id,payload,created_ms) VALUES('memory',?,?,?)").bind::<Text,_>(&id).bind::<Text,_>(&payload).bind::<BigInt,_>(now).execute(c)?;
@@ -475,7 +486,7 @@ pub fn coverage(st:&Store)->Result<Value>{
 }
 fn snapshot(state:&str,examined:usize,submitted:usize,made:usize)->Value{
  let full=full_history_provider();
- json!({"state":state,"examined":examined,"submitted_to_gemini":submitted,"new_review_proposals":made,"batch_limit":BATCH,"lookback_days":null,"history_scope":history_scope(full),"daily_request_limit":daily_request_limit(),"backlog_interval_secs":backlog_delay_secs(),"idle_interval_secs":IDLE_SECS,"live_settle_ms":SETTLE_MS,"live_priority_alternates_with_backlog":true,"pending_limit":max_pending(full),"pending_per_chat":chat_pending_limit(full),"fair_round_robin":true,"alternating_dense_backlog_priority":full,"historical_direct_extraction":full,"includes_owner_and_contact":true,"cross_batch_context":true,"max_context_messages":CONTEXT_BATCH,"post_consent_only":!full,"retrospective_provider_opt_in":full,"automatic_confirmation":false,"automatic_sharing":false,"extractor":"gemini_relationship_memory_v2","checked_at":chrono::Utc::now().to_rfc3339()})
+ json!({"state":state,"examined":examined,"submitted_to_gemini":submitted,"new_review_proposals":made,"batch_limit":BATCH,"dense_new_batch_limit":DENSE_NEW_BATCH,"dense_total_batch_limit":DENSE_NEW_BATCH+CONTEXT_BATCH,"lookback_days":null,"history_scope":history_scope(full),"daily_request_limit":daily_request_limit(),"backlog_interval_secs":backlog_delay_secs(),"idle_interval_secs":IDLE_SECS,"live_settle_ms":SETTLE_MS,"live_priority_alternates_with_backlog":true,"pending_limit":max_pending(full),"pending_per_chat":chat_pending_limit(full),"fair_round_robin":true,"alternating_dense_backlog_priority":full,"historical_direct_extraction":full,"includes_owner_and_contact":true,"cross_batch_context":true,"max_context_messages":CONTEXT_BATCH,"post_consent_only":!full,"retrospective_provider_opt_in":full,"automatic_confirmation":false,"automatic_sharing":false,"extractor":"gemini_relationship_memory_v2","checked_at":chrono::Utc::now().to_rfc3339()})
 }
 async fn cycle(st:&Store,prefer_live:bool)->Result<Value>{
  let now=chrono::Utc::now().timestamp_millis();
@@ -744,5 +755,34 @@ pub async fn run(s:Arc<crate::App>){
   assert_eq!(sql_query("SELECT COUNT(*) AS n FROM memory_gemini_seen WHERE chat='222@lid'").get_result::<Count>(&mut *c).unwrap().n,1);
   sql_query("DELETE FROM messages WHERE chat='222@lid'").execute(&mut *c).unwrap();
   assert_eq!(sql_query("SELECT COUNT(*) AS n FROM memory_gemini_seen").get_result::<Count>(&mut *c).unwrap().n,0);
+ }
+}
+
+#[cfg(test)]mod v17_throughput_tests{
+ use super::*;
+ #[test]fn dense_short_history_doubles_new_rows_without_crossing_chat_or_byte_budget(){
+  let st=Store::open(std::path::Path::new(":memory:")).unwrap();let now=chrono::Utc::now().timestamp_millis();
+  for i in 0..180{st.ingest(crate::store::Message{chat:"111@lid".into(),id:format!("m{i}"),sender:"111@lid".into(),timestamp:(now-600000+i).to_string(),own:0,text:"ok".into()}).unwrap();}
+  let dense=batch_window_ranked(&st,now,LOOKBACK_MS,true,true).unwrap();let fair=batch_window_ranked(&st,now,LOOKBACK_MS,true,false).unwrap();
+  assert_eq!(dense.len(),120);assert_eq!(fair.len(),60);assert!(dense.iter().all(|r|r.chat=="111@lid"));assert!(evidence(&dense).iter().all(|v|v["text"]=="ok"));assert!(evidence(&dense).iter().map(|v|v.to_string().len()).sum::<usize>()<MAX_INPUT_BYTES);
+  let p=st.policy("111@lid").unwrap();{let mut c=st.0.lock().unwrap();sql_query("UPDATE messages SET timestamp=CAST(timestamp AS INTEGER)+1 WHERE chat='111@lid' AND id='m0'").execute(&mut *c).unwrap();}
+  assert!(commit_mode(&st,&dense,&p,&[],now,true).is_err());
+  assert_eq!(sql_query("SELECT COUNT(*) AS n FROM memory_gemini_seen").get_result::<Count>(&mut *st.0.lock().unwrap()).unwrap().n,0);
+ }
+}
+
+#[cfg(test)]mod v17_derived_memory_revision_tests{
+ use super::*;
+ #[test]fn source_change_retracts_only_derived_exact_chat_records(){
+  let st=Store::open(std::path::Path::new(":memory:")).unwrap();
+  for j in ["111@lid","222@lid"]{st.ingest(crate::store::Message{chat:j.into(),id:"same".into(),sender:j.into(),timestamp:"1700000000000".into(),own:0,text:"old evidence".into()}).unwrap();}
+  let mut ids=Vec::new();
+  for j in ["111@lid","222@lid"]{let r=st.save_record("memory",None,json!({"chat_jid":j,"text":"fixture derived","source_message_id":"same","origin":"v15_gemini_relationship_review","confirmed_by_user":true,"shareable":true,"allowed_chat_jids":[j]})).unwrap();ids.push(r["record_id"].as_str().unwrap().to_owned());}
+  let manual=st.save_record("memory",None,json!({"chat_jid":"111@lid","text":"manual memory","source_message_id":"same","confirmed_by_user":true})).unwrap()["record_id"].as_str().unwrap().to_owned();
+  {let mut c=st.0.lock().unwrap();sql_query("UPDATE messages SET text='revised' WHERE chat='111@lid' AND id='same'").execute(&mut *c).unwrap();}
+  let a=st.record("memory",&ids[0]).unwrap();assert_eq!(a["data"]["status"],"retracted");assert_eq!(a["data"]["shareable"],false);assert_eq!(a["data"]["confirmed_by_user"],false);assert_eq!(a["data"]["source_invalidated"],true);assert!(!crate::workspace::current(&a));
+  assert!(crate::workspace::current(&st.record("memory",&ids[1]).unwrap()));assert!(crate::workspace::current(&st.record("memory",&manual).unwrap()));
+  {let mut c=st.0.lock().unwrap();sql_query("DELETE FROM messages WHERE chat='222@lid' AND id='same'").execute(&mut *c).unwrap();}
+  assert!(!crate::workspace::current(&st.record("memory",&ids[1]).unwrap()));
  }
 }
