@@ -20,6 +20,7 @@ mod workspace;
 mod calendar;
 mod documents;
 mod document_sandbox;
+mod media_sandbox;
 mod protocol;
 mod voice_state;
 mod call_routing;
@@ -566,6 +567,7 @@ fn main()->Result<()> {
     // Worker modes must precede all service initialization and telemetry.
     if std::env::args().nth(1).as_deref()==Some("document-sandbox-test"){return document_sandbox::self_test()}
     if std::env::args().nth(1).as_deref()==Some("document-qualification-test"){return documents::qualification_test()}
+    if std::env::args().nth(1).as_deref()==Some("media-sandbox-test"){return media_sandbox::self_test()}
     if std::env::args().nth(1).as_deref()==Some("media-qualification-test"){return media::qualification_test()}
     if std::env::args().nth(1).as_deref()==Some("extract-pdf-worker"){return documents::pdf_worker()}
     if std::env::args().nth(1).as_deref()==Some("extract-office-worker"){return documents::office_worker(&std::env::args().nth(2).context("document type required")?)}

@@ -217,6 +217,7 @@ fn transcode(bytes:Vec<u8>)->Result<Vec<u8>>{
     unsafe{cmd.pre_exec(||{let cpu=libc::rlimit{rlim_cur:10,rlim_max:12};let mem=libc::rlimit{rlim_cur:512*1024*1024,rlim_max:512*1024*1024};if libc::setrlimit(libc::RLIMIT_CPU,&cpu)!=0||libc::setrlimit(libc::RLIMIT_AS,&mem)!=0{return Err(std::io::Error::last_os_error())}
         #[cfg(target_os="linux")]
         if libc::prctl(libc::PR_SET_NO_NEW_PRIVS,1,0,0,0)!=0{return Err(std::io::Error::last_os_error())}Ok(())});}
+    crate::media_sandbox::prepare(&mut cmd)?;
     let mut child=cmd.spawn()?;let mut stdin=child.stdin.take().context("audio input")?;
     let writer=std::thread::spawn(move||stdin.write_all(&bytes));
     let mut out=Vec::new();let read=child.stdout.take().context("audio output")?.take(MAX as u64+1).read_to_end(&mut out);

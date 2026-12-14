@@ -22,6 +22,7 @@ RUN chmod 0755 /usr/local/bin/native-entrypoint
 # Exercise the exact final runtime libraries and unprivileged user, with no network.
 RUN --network=none gosu copilot /usr/local/bin/wacopilot-native document-sandbox-test && \
     gosu copilot /usr/local/bin/wacopilot-native document-qualification-test && \
+    gosu copilot /usr/local/bin/wacopilot-native media-sandbox-test && \
     gosu copilot /usr/local/bin/wacopilot-native media-qualification-test
 ENV V12_STATE_DIR=/data/v12 V12_ENABLE_WRITES=0 V12_PORT=8092
 EXPOSE 8092
