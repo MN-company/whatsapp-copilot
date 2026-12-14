@@ -7,13 +7,19 @@ pub(crate) fn clip(text:&str,max:usize)->String{
     while !text.is_char_boundary(end){end-=1}
     text[..end].to_owned()
 }
+fn provider_text(text:&str,max:usize)->String{
+    if crate::memory_backfill::credential_hint(text){"[credential-like content omitted]".to_owned()}else{clip(text,max)}
+}
 fn message(v:&Value,max:usize)->Value{
-    json!({"id":v["id"],"is_from_me":v["is_from_me"],"timestamp_ms":v["timestamp_ms"],"media_type":v["media_type"],"content":clip(v["content"].as_str().unwrap_or(""),max)})
+    let text=v["content"].as_str().unwrap_or("");
+    let content=provider_text(text,max);
+    json!({"id":v["id"],"is_from_me":v["is_from_me"],"timestamp_ms":v["timestamp_ms"],"media_type":v["media_type"],"content":content})
 }
 pub fn query(ctx:&Value)->String{
     let latest=ctx["messages"][0]["content"].as_str().unwrap_or("");
+    if crate::memory_backfill::credential_hint(latest){return String::new()}
     if latest.chars().count()>=24{return clip(latest,1000)}
-    let parts=ctx["messages"].as_array().into_iter().flatten().take(4).filter_map(|r|r["content"].as_str()).map(|t|clip(t,250)).collect::<Vec<_>>();
+    let parts=ctx["messages"].as_array().into_iter().flatten().take(4).filter_map(|r|r["content"].as_str()).filter(|t|!crate::memory_backfill::credential_hint(t)).map(|t|clip(t,250)).collect::<Vec<_>>();
     clip(&parts.join("\n"),1000)
 }
 // Bounded lexical recall from the persistent message store. No external
@@ -66,8 +72,7 @@ pub(crate) fn same_chat_recall(st:&crate::store::Store,chat:&str,ctx:&Value,q:&s
     let mut out=Vec::new();let mut budget=3000usize;
     for (_,r) in ranked{
         if out.len()>=6||budget==0{break}
-        let low=r.content.to_lowercase();
-        if ["password","otp","pin code","codice di verifica","api key","token segreto","iban"].iter().any(|w|low.contains(w)){continue}
+        if crate::memory_backfill::credential_hint(&r.content){continue}
         let content=clip(&r.content,budget.min(600));budget=budget.saturating_sub(content.len());
         if !content.trim().is_empty(){out.push(json!({"id":r.id,"content":content,"timestamp_ms":r.stamp,"is_from_me":r.own!=0,"source":"same_chat_history"}))}
     }
@@ -91,7 +96,7 @@ pub async fn approved_memory_for_route(s:&crate::App,chat:&str,ctx:&Value)->anyh
 async fn approved_memory_inner(s:&crate::App,chat:&str,ctx:&Value,route:bool)->anyhow::Result<Vec<Value>>{
     let q=query(ctx);if q.trim().is_empty(){return Ok(vec![])}
     if !group_memory_allowed(&s.store,chat){return Ok(vec![])}
-    let candidates=s.store.memory_candidates(Some(chat))?.into_iter().filter(|r|shareable(r,chat)).collect::<Vec<_>>();
+    let candidates=s.store.memory_candidates(Some(chat))?.into_iter().filter(|r|shareable(r,chat)&&r["data"]["text"].as_str().is_some_and(|t|!crate::memory_backfill::credential_hint(t))).collect::<Vec<_>>();
     if candidates.is_empty(){return Ok(vec![])}
     let rows=if route&&crate::gemini_decisions::enabled()&&candidates.len()<=8{candidates}else{crate::semantic::rank_cached_subset(s,&q,candidates,4,route).await};
     Ok(rows.into_iter().filter_map(|r|{
@@ -101,7 +106,7 @@ async fn approved_memory_inner(s:&crate::App,chat:&str,ctx:&Value,route:bool)->a
     }).collect())
 }
 pub fn model_facts(rows:&[Value])->Vec<Value>{
-    rows.iter().filter_map(|r|Some(json!({"text":clip(r["data"]["text"].as_str()?,500),"source":"owner_confirmed_recipient_grant"}))).collect()
+    rows.iter().filter_map(|r|{let t=r["data"]["text"].as_str()?;if crate::memory_backfill::credential_hint(t){return None}Some(json!({"text":clip(t,500),"source":"owner_confirmed_recipient_grant"}))}).collect()
 }
 pub fn grants_current(st:&crate::store::Store,chat:&str,rows:&[Value])->bool{
     if !rows.is_empty()&&!group_memory_allowed(st,chat){return false}
@@ -155,8 +160,8 @@ pub fn reply_evidence(ctx:&Value,preferences:&Value)->Value{
         }
         styles.push(message(row,400));
     }
-    let rules=preferences["approved_style_observations"].as_array().into_iter().flatten().filter_map(Value::as_str).take(4).map(|s|clip(s,400)).collect::<Vec<_>>();
-    json!({"messages":messages,"same_chat_history":history,"style_examples":styles,"owner_style_message_ids":style_ids,"style_profile":style_profile(&ctx["style_examples"]),"owner_style":{"expressive":preferences["expressive"],"style_example":clip(preferences["style_example"].as_str().unwrap_or(""),1000),"approved_style_observations":rules},"history_complete":false})
+    let rules=preferences["approved_style_observations"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|s|!crate::memory_backfill::credential_hint(s)).take(4).map(|s|clip(s,400)).collect::<Vec<_>>();
+    json!({"messages":messages,"same_chat_history":history,"style_examples":styles,"owner_style_message_ids":style_ids,"style_profile":style_profile(&ctx["style_examples"]),"owner_style":{"expressive":preferences["expressive"],"style_example":provider_text(preferences["style_example"].as_str().unwrap_or(""),1000),"approved_style_observations":rules},"history_complete":false})
 }
 #[cfg(test)]mod tests{
     use super::*;
@@ -295,5 +300,13 @@ pub(crate) fn review_context(e:&Value,x:&Value)->Value{
    assert_eq!(shareable(&r,chat),expect,"grant mask {mask}");checked+=1;allowed+=usize::from(expect);
   }
   assert_eq!(checked,256);assert_eq!(allowed,1);
+ }
+}
+
+#[cfg(test)]mod v17_provider_privacy_tests{use super::*;
+ #[test]fn credentials_do_not_enter_retrieval_or_recent_context(){
+  let ctx=json!({"messages":[{"id":"a","content":"password fixture","is_from_me":false,"media_type":""},{"id":"b","content":"ci vediamo domani","is_from_me":true,"media_type":""}]});
+  assert!(query(&ctx).is_empty());let e=reply_evidence(&ctx,&json!({}));assert!(!e.to_string().contains("password fixture"));assert!(e.to_string().contains("ci vediamo domani"));
+  assert!(model_facts(&[json!({"data":{"text":"Bearer fixture"}})]).is_empty());
  }
 }

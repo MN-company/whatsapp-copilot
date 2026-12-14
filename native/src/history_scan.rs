@@ -4,7 +4,6 @@ use crate::store::Store;
 use anyhow::{Result,ensure};
 use diesel::{Connection,RunQueryDsl,sql_query,QueryableByName,sql_types::{Text,BigInt,Integer}};
 use serde_json::{Value,json};
-use std::collections::BTreeMap;
 #[derive(QueryableByName)]struct Chat{#[diesel(sql_type=Text)]chat:String}
 #[derive(QueryableByName)]struct Count{#[diesel(sql_type=BigInt)]n:i64}
 #[derive(QueryableByName)]struct Row{
@@ -41,7 +40,7 @@ pub(crate) fn refresh(st:&Store,force:bool)->Result<Value>{
   c.transaction::<(),anyhow::Error,_>(|c|{
    let mut cursor=0i64;let mut total=0i64;let mut incoming=0i64;let mut outgoing=0i64;
    let mut media=0i64;let mut sensitive=0i64;let mut oversized=0i64;let mut empty=0i64;
-   let mut intents=BTreeMap::<String,u64>::new();
+   let mut eligible_text=0i64;
    loop{
     let rows=sql_query("SELECT m.rowid AS rid,m.own,CASE WHEN length(CAST(m.text AS BLOB))<=4096 THEN m.text ELSE '' END AS content,COALESCE(x.media_type,'') AS media,length(CAST(m.text AS BLOB)) AS bytes FROM messages m LEFT JOIN message_meta x ON x.chat=m.chat AND x.id=m.id WHERE m.chat=? AND m.rowid>? ORDER BY m.rowid LIMIT 512").bind::<Text,_>(&d.chat).bind::<BigInt,_>(cursor).load::<Row>(c)?;
     if rows.is_empty(){break}
@@ -52,15 +51,13 @@ pub(crate) fn refresh(st:&Store,force:bool)->Result<Value>{
      if r.bytes>4096{oversized+=1;continue}
      if r.content.trim().is_empty(){empty+=1;continue}
      if crate::memory_backfill::secret_hint(&r.content){sensitive+=1;continue}
-     // These are descriptive heuristic categories, never training labels or
-     // permission to act. Do not retain text, excerpts or participant names.
-     if r.own==0{*intents.entry(crate::system1::predict(&r.content,"").intent.label().to_owned()).or_default()+=1;}
+     eligible_text+=1;
     }
    }
    if total==0{
     sql_query("DELETE FROM v17_history_stats WHERE chat=?").bind::<Text,_>(&d.chat).execute(c)?;
    }else{
-    let payload=json!({"incoming":incoming,"outgoing":outgoing,"media_metadata_only":media,"sensitive_skipped":sensitive,"oversized_skipped":oversized,"empty_text":empty,"incoming_intents":intents});
+    let payload=json!({"incoming":incoming,"outgoing":outgoing,"media_metadata_only":media,"sensitive_skipped":sensitive,"oversized_skipped":oversized,"empty_text":empty,"eligible_text":eligible_text,"incoming_intents":{}});
     sql_query("INSERT INTO v17_history_stats(chat,examined,payload,updated_ms) VALUES(?,?,?,?) ON CONFLICT(chat) DO UPDATE SET examined=excluded.examined,payload=excluded.payload,updated_ms=excluded.updated_ms").bind::<Text,_>(&d.chat).bind::<BigInt,_>(total).bind::<Text,_>(payload.to_string()).bind::<BigInt,_>(chrono::Utc::now().timestamp_millis()).execute(c)?;
    }
    sql_query("DELETE FROM v17_history_dirty WHERE chat=?").bind::<Text,_>(&d.chat).execute(c)?;

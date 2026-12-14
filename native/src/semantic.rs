@@ -33,6 +33,7 @@ impl Store{
 
 }
 pub(crate) async fn embed(store:&Store,client:&reqwest::Client,key:&str,text:&str,query:bool,budget_kind:&str)->Result<Vec<f32>>{
+    ensure!(!crate::memory_backfill::credential_hint(text),"credential_like_embedding_input");
     let prompt=if query{format!("task: search result | query: {text}")}else{format!("title: none | text: {text}")};
     let request=client.post(format!("https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:embedContent")).header("x-goog-api-key",key).timeout(Duration::from_secs(5)).json(&json!({"model":format!("models/{MODEL}"),"content":{"parts":[{"text":prompt}]},"outputDimensionality":DIM}));
     let v=super::provider_http::budgeted_json(store,MODEL,budget_kind,request).await?;
@@ -42,6 +43,7 @@ pub(crate) async fn embed(store:&Store,client:&reqwest::Client,key:&str,text:&st
 static INFLIGHT:std::sync::LazyLock<tokio::sync::Mutex<std::collections::HashMap<String,std::sync::Weak<tokio::sync::Mutex<()>>>>>=std::sync::LazyLock::new(||tokio::sync::Mutex::new(std::collections::HashMap::new()));
 async fn cached(k:&str)->Option<Vec<f32>>{let mut c=QUERY_CACHE.lock().await;c.retain(|(_,t,_)|t.elapsed()<Duration::from_secs(3600));c.iter().find(|(key,_,_)|key==k).map(|(_,_,v)|v.clone())}
 pub(crate) async fn query_cached(store:&Store,client:&reqwest::Client,key:&str,q:&str,budget_kind:&str)->Result<(Vec<f32>,bool)>{
+    ensure!(!crate::memory_backfill::credential_hint(q),"credential_like_embedding_input");
     let cache_key=fingerprint(&format!("{MODEL}\0{q}"));
     if let Some(v)=cached(&cache_key).await{return Ok((v,true))}
     let gate={let mut map=INFLIGHT.lock().await;map.retain(|_,v|v.strong_count()>0);
@@ -156,7 +158,7 @@ pub async fn retrieve(s:&App,q:&str,chat:Option<&str>,limit:usize,lexical:Vec<Va
         let mut ranked=Vec::new();let mut created=0;
         for r in candidates{
             let k=r["kind"].as_str().context("kind")?;let id=r["record_id"].as_str().context("record id")?;
-            let text=r["data"]["text"].as_str().context("memory text")?;let hash=fingerprint(text);
+            let text=r["data"]["text"].as_str().context("memory text")?;if crate::memory_backfill::credential_hint(text){continue}let hash=fingerprint(text);
             let vector=if let Some(v)=s.store.vector(k,id,&hash)?{v}else{
                 if created>=3{continue}
                 let v=embed(&s.store,&client,&key,&text.chars().take(1800).collect::<String>(),false,"embedding_document").await?;
@@ -210,6 +212,7 @@ async fn index_cycle(s:&App)->Result<crate::guardian::Outcome>{
         if made>=2{break}
         if s.store.pause()?{return Ok(Outcome::Skipped)}
         let(Some(k),Some(id),Some(text))=(r["kind"].as_str(),r["record_id"].as_str(),r["data"]["text"].as_str())else{continue};
+        if crate::memory_backfill::credential_hint(text){continue}
         let hash=fingerprint(text);
         if s.store.vector(k,id,&hash)?.is_some(){continue}
         let latest=s.store.record(k,id)?;
@@ -268,3 +271,14 @@ pub async fn index_worker(s:std::sync::Arc<App>){
 #[cfg(test)]mod bounded_rank_tests{use super::*;
 #[test]fn retains_top_results_with_deterministic_ties_and_constant_bound(){let mut ranked=Vec::new();for i in (0..1000).rev(){retain_best(&mut ranked,(i%7)as f32,json!({"record_id":format!("{i:04}")}),4);assert!(ranked.len()<=4);}assert_eq!(ranked.iter().map(|(score,_)|*score).collect::<Vec<_>>(),vec![6.0;4]);assert_eq!(ranked.iter().map(|(_,r)|r["record_id"].as_str().unwrap()).collect::<Vec<_>>(),vec!["0006","0013","0020","0027"]);}}
 
+
+#[cfg(test)]mod credential_embedding_tests{
+ use super::*;
+ #[tokio::test]async fn blocked_credential_does_not_consume_quota(){
+  let st=Store::open(std::path::Path::new(":memory:")).unwrap();
+  let client=reqwest::Client::new();
+  assert_eq!(embed(&st,&client,"fixture","password fixture",true,"embedding_query").await.unwrap_err().to_string(),"credential_like_embedding_input");
+  assert!(query_cached(&st,&client,"fixture","password fixture","embedding_query").await.is_err());
+  assert_eq!(st.provider_usage().unwrap()["reserved_provider_requests"],0);
+ }
+}

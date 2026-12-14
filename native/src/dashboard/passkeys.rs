@@ -109,10 +109,12 @@ pub(super) async fn handle(s:&App,a:&Value,origin:&str,account:Option<&OwnerAcco
     let action=a["action"].as_str().unwrap_or("");
     // Public passkey attempts cannot consume the validated-owner password lane.
     if action.starts_with("passkey_register_"){ensure!(session,"session required");}
+    let lane_name=if session{"owner"}else{"passkey"};
     let lane=if session{&AUTH_OWNER_LANE}else{&AUTH_PASSKEY_LANE};
     let mut lane=lane.try_lock().map_err(|_|anyhow::anyhow!("authentication busy"))?;
     lane.retain(|t|t.elapsed()<Duration::from_secs(60));
     ensure!(lane.len()<6,"too many attempts");
+    ensure!(s.store.reserve_auth_attempt(lane_name,chrono::Utc::now().timestamp_millis())?,"too many attempts");
     lane.push(Instant::now());
     match action{
         "passkey_register_begin"=>{
@@ -133,7 +135,7 @@ pub(super) async fn handle(s:&App,a:&Value,origin:&str,account:Option<&OwnerAcco
             let (raw,mut keys)=load(&s.store,origin,k)?;
             ensure!(!keys.iter().any(|key|key.cred_id()==passkey.cred_id()),"duplicate credential");
             keys.push(passkey);save_with_session(&s.store,origin,k,raw.as_deref(),&keys,Some(&binding))?;
-            lane.clear();
+            let _=s.store.clear_auth_attempts(lane_name);lane.clear();
             Ok(response(StatusCode::OK,json!({"ok":true,"passkey_count":keys.len()})))
         }
         "passkey_login_begin"|"passkey_recover_begin"=>{
@@ -165,7 +167,7 @@ pub(super) async fn handle(s:&App,a:&Value,origin:&str,account:Option<&OwnerAcco
             }else{save(&s.store,origin,k,raw.as_deref(),&keys)?;k.to_owned()};
             // dashboard_issue verifies the owner epoch inside the write transaction.
             let token=s.store.dashboard_issue(origin,&next,old)?;
-            lane.clear();
+            let _=s.store.clear_auth_attempts(lane_name);lane.clear();
             let mut r=response(StatusCode::OK,json!({"ok":true,"expires_in":TTL}));
             r.headers_mut().insert(header::SET_COOKIE,header::HeaderValue::from_str(&format!("{COOKIE}={token}; Max-Age={TTL}; Path=/; Secure; HttpOnly; SameSite=Strict"))?);
             if pin_mode(&next){r.headers_mut().append(header::SET_COOKIE,header::HeaderValue::from_str(&format!("{DEVICE_COOKIE}={}; Max-Age=31536000; Path=/; Secure; HttpOnly; SameSite=Strict",device_token(&next,origin)))?);}

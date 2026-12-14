@@ -58,16 +58,8 @@ mod provider_budget;
 mod gemini_decisions;
 mod triage;
 mod guardian;
-mod system1;
-mod bea_micro;
-mod bea_context;
-mod bea_personal;
-mod bea_semantic;
-mod bea_training_job;
 mod provider_circuit;
 mod adaptive_feedback;
-mod decision_model;
-mod personal_decision;
 mod memory_consolidation;
 mod memory_backfill;
 use anyhow::{Context,Result};
@@ -767,6 +759,4 @@ mod contextual_send_tests {
  }
 }
 
-#[cfg(test)]mod v17_intelligence_policy_tests{
- #[test]fn learned_runtime_paths_disabled(){assert!(!crate::bea_micro::enabled());assert!(!crate::bea_context::enabled());assert!(!crate::system1::enabled());assert!(crate::bea_micro::advice("test","").is_null());assert!(!crate::bea_micro::may_bypass_gateway(&serde_json::json!({}),"test?","",&serde_json::json!({})));}
-}
+

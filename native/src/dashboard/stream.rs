@@ -6,7 +6,7 @@ pub(super) async fn stream_events(State(s):State<Arc<App>>,axum::extract::Query(
     use axum::response::sse::{Sse,Event,KeepAlive};
     use std::{convert::Infallible,time::{Duration,Instant}};
     let origin=q.origin;let token=cookie(&h).map(str::to_owned);
-    let allowed=std::env::var("DASHBOARD_ORIGIN").ok().is_some_and(|v|v.split(',').map(str::trim).any(|x|!x.is_empty()&&x==origin));
+    let allowed=super::origin_allowed(&origin);
     let fetch_site=h.get("sec-fetch-site").and_then(|v|v.to_str().ok());
     if !allowed||fetch_site.is_some_and(|v|v!="same-origin"&&v!="none")||!key(&s).and_then(|k|s.store.dashboard_valid(&origin,&k,token.as_deref())).unwrap_or(false){return response(StatusCode::UNAUTHORIZED,json!({"error":"Accesso richiesto"}))}
     let Ok(permit)=STREAM_LIMIT.clone().try_acquire_owned()else{return response(StatusCode::TOO_MANY_REQUESTS,json!({"error":"Troppe connessioni"}))};

@@ -18,6 +18,7 @@ static SERIAL:Mutex<()>=Mutex::new(());
 fn safe_sample(t:&str)->bool{
     let t=t.trim();
     if t.is_empty()||t.len()>1600||!t.chars().any(|c|c.is_alphabetic()){return false}
+    if crate::memory_backfill::credential_hint(t){return false}
     let l=t.to_lowercase();
     if ["password","passcode","codice di verifica","verification code","otp","pin code","iban","api key","api_key","secret key","token segreto","https://","http://","www.","@","-----begin","private key"].iter().any(|k|l.contains(k)){return false}
     let mut digits=0;

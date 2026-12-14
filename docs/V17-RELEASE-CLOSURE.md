@@ -21,3 +21,7 @@ Synthetic cases are useful for deterministic behavior, not a substitute for real
 ## Current candidate consolidation
 
 The shared native source revision has passed 335 backend Rust tests, including exact-chat source invalidation, bounded dense history selection, persisted provider latency histograms and explicit-feedback metrics. The legacy local inference workers are no longer started. No outbound authorization or budget change is introduced. Full historical coverage, real-account acceptance, independently reviewed semantic quality and the 24-hour soak remain open. The public source keeps its installation-specific notification links and documentation.
+
+## Structural and privacy consolidation
+
+The shared native source revision has passed 317 Rust tests and the isolated locked feature qualification. Eight retired local-model modules and 42 dependency packages are removed. Authentication admission is durable, credential-like text is filtered before inference and embedding, and late source metadata can invalidate derived memories. This protection is conservative and does not guarantee complete detection of secrets or redaction of media. Full historic coverage, independent quality assessment and real-account acceptance remain open. No changes to outbound authorization or provider budget.

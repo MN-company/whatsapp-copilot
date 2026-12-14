@@ -36,6 +36,7 @@ pub(crate) async fn expert_answer(store:&crate::store::Store,question:String,sea
         let c=&result["candidates"][0];
         // Never speak partial, truncated or safety-blocked expert output.
         let answer=super::provider_http::candidate_text(&result)?;
+        ensure!(!super::memory_backfill::credential_hint(&answer),"expert_scope_limited");
         if super::gemini_decisions::enabled(){
             let review=super::gemini_decisions::evaluate(store,"voice_reasoning",&json!({"question":q,"answer":answer}),json!({"relevant":super::gemini_decisions::noul("Is the answer directly relevant, suitable to speak aloud, and free from unsupported promises or private disclosures? This is not a factual verification of external claims.")}),Duration::from_secs(4)).await?;
             ensure!(super::gemini_decisions::yes(&review["relevant"]),"expert_scope_limited");

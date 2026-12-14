@@ -19,7 +19,10 @@ fn now()->i64{chrono::Utc::now().timestamp()}
 fn digest(s:&str)->String{format!("{:x}",Sha256::digest(s.as_bytes()))}
 fn valid_cookie(s:&str)->bool{s.len()==43&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_')}
 fn epoch(key:&str)->String{digest(&format!("v12-dashboard:{key}"))}
-fn cookie(h:&HeaderMap)->Option<&str>{h.get(header::COOKIE)?.to_str().ok()?.split(';').map(str::trim).find_map(|s|s.strip_prefix("__Host-copilot_session=")).filter(|s|valid_cookie(s))}
+fn cookie(h:&HeaderMap)->Option<&str>{
+ let mut tokens=h.get_all(header::COOKIE).iter().filter_map(|v|v.to_str().ok()).flat_map(|v|v.split(';')).map(str::trim).filter_map(|s|s.strip_prefix("__Host-copilot_session="));
+ let token=tokens.next()?;if tokens.next().is_some()||!valid_cookie(token){return None}Some(token)
+}
 fn bootstrap_key(s:&App)->String{std::env::var("DASHBOARD_ACCESS_TOKEN").ok().filter(|v|v.len()>=32).unwrap_or_else(||s.token.clone())}
 // The dashboard's password and session epoch are independent from MCP tokens.
 #[derive(Clone,QueryableByName)]
@@ -132,12 +135,33 @@ fn authorized(h:&HeaderMap,k:&str)->bool{h.get(header::AUTHORIZATION).and_then(|
 #[derive(QueryableByName)]struct EventRow{#[diesel(sql_type=Text)]chat:String,#[diesel(sql_type=Text)]mid:String,#[diesel(sql_type=Text)]state:String,#[diesel(sql_type=Text)]reply:String,#[diesel(sql_type=Text)]reason:String,#[diesel(sql_type=BigInt)]created_ms:i64,#[diesel(sql_type=BigInt)]updated_ms:i64}
 pub(crate) fn session_table(c:&mut SqliteConnection)->Result<()>{
     sql_query("CREATE TABLE IF NOT EXISTS dashboard_sessions(digest TEXT PRIMARY KEY,origin TEXT NOT NULL,epoch TEXT NOT NULL,expires INTEGER NOT NULL,created INTEGER NOT NULL)").execute(c)?;
+    sql_query("CREATE TABLE IF NOT EXISTS dashboard_auth_attempts(seq INTEGER PRIMARY KEY AUTOINCREMENT,lane TEXT NOT NULL,at_ms INTEGER NOT NULL)").execute(c)?;
+    sql_query("CREATE INDEX IF NOT EXISTS dashboard_auth_attempts_lane ON dashboard_auth_attempts(lane,at_ms)").execute(c)?;
     sql_query("CREATE TABLE IF NOT EXISTS dashboard_owner(id INTEGER PRIMARY KEY CHECK(id=1),salt TEXT NOT NULL,hash TEXT NOT NULL,session_key TEXT NOT NULL)").execute(c)?;
     sql_query("CREATE TABLE IF NOT EXISTS dashboard_recovery_used(digest TEXT PRIMARY KEY,used_at INTEGER NOT NULL)").execute(c)?;
     sql_query("CREATE TABLE IF NOT EXISTS dashboard_recovery_key(id INTEGER PRIMARY KEY CHECK(id=1),digest TEXT NOT NULL,created INTEGER NOT NULL)").execute(c)?;
     sql_query("CREATE TABLE IF NOT EXISTS dashboard_passkeys(origin TEXT NOT NULL,epoch TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(origin,epoch))").execute(c)?;Ok(())
 }
 impl Store{
+    // Persist admission before expensive password/WebAuthn operations. A process
+    // restart or a cancelled HTTP request cannot reset the attempt budget.
+    fn reserve_auth_attempt(&self,lane:&str,at:i64)->Result<bool>{
+        ensure!(matches!(lane,"owner"|"password"|"passkey"),"invalid authentication lane");
+        let mut c=self.0.lock()?;
+        c.transaction::<bool,anyhow::Error,_>(|c|{
+            sql_query("DELETE FROM dashboard_auth_attempts WHERE at_ms<=?").bind::<BigInt,_>(at.saturating_sub(60_000)).execute(c)?;
+            #[derive(QueryableByName)]struct Count{#[diesel(sql_type=BigInt)]n:i64}
+            let n=sql_query("SELECT COUNT(*) AS n FROM dashboard_auth_attempts WHERE lane=?").bind::<Text,_>(lane).get_result::<Count>(c)?.n;
+            if n>=6{return Ok(false)}
+            sql_query("INSERT INTO dashboard_auth_attempts(lane,at_ms) VALUES(?,?)").bind::<Text,_>(lane).bind::<BigInt,_>(at).execute(c)?;
+            Ok(true)
+        })
+    }
+    fn clear_auth_attempts(&self,lane:&str)->Result<()>{
+        ensure!(matches!(lane,"owner"|"password"|"passkey"),"invalid authentication lane");
+        let mut c=self.0.lock()?;
+        sql_query("DELETE FROM dashboard_auth_attempts WHERE lane=?").bind::<Text,_>(lane).execute(&mut *c)?;Ok(())
+    }
     fn dashboard_issue(&self,origin:&str,key:&str,old:Option<&str>)->Result<String>{
         let mut c=self.0.lock().map_err(|_|anyhow::anyhow!("store unavailable"))?;
         session_table(&mut c)?;
@@ -296,7 +320,7 @@ async fn dispatch(s:Arc<App>,a:Value)->Result<Value>{
             let ack=items.iter().filter(|r|r["attention"]["kind"]=="acknowledgment").count();
             let today=chrono::Utc::now().with_timezone(&chrono_tz::Europe::Rome).date_naive();
             let calls=calls.into_iter().filter(|r|r["active"]==true||r["created"].as_f64().and_then(|v|chrono::DateTime::from_timestamp(v as i64,0)).is_some_and(|t|t.with_timezone(&chrono_tz::Europe::Rome).date_naive()==today)).take(12).collect::<Vec<_>>();
-            Ok(json!({"connected":s.connected.load(Ordering::Acquire),"inbox":inbox,"attention":{"reply":reply,"review":review,"acknowledgments":ack,"bounded":true,"history_complete":false},"work":work,"organizer":super::organizer::status(&s.store),"guardian":s.guardian.status(),"decision_usage":super::gemini_decisions::usage(&s.store).unwrap_or(Value::Null),"provider_usage":s.store.provider_usage().unwrap_or(Value::Null),"system1":super::system1::status(),"adaptive_feedback":super::adaptive_feedback::status(),"autopilot_health":s.store.autopilot_health()?,"recent_decisions":recent,"actual_auto_replies":s.store.actual_auto_replies(30)?,"pending":pending,"calls":calls,"integrations":{"bark":super::bark::status(&s.store),"contacts":super::contacts_icloud::status(&s.store),"google":google,"icloud":icloud},"paused":s.store.pause()?||!s.writes}))
+            Ok(json!({"connected":s.connected.load(Ordering::Acquire),"inbox":inbox,"attention":{"reply":reply,"review":review,"acknowledgments":ack,"bounded":true,"history_complete":false},"work":work,"organizer":super::organizer::status(&s.store),"guardian":s.guardian.status(),"decision_usage":super::gemini_decisions::usage(&s.store).unwrap_or(Value::Null),"provider_usage":s.store.provider_usage().unwrap_or(Value::Null),"system1":json!({"state":"retired","local_models_enabled":false,"routing_authority":false}),"adaptive_feedback":super::adaptive_feedback::status(),"autopilot_health":s.store.autopilot_health()?,"recent_decisions":recent,"actual_auto_replies":s.store.actual_auto_replies(30)?,"pending":pending,"calls":calls,"integrations":{"bark":super::bark::status(&s.store),"contacts":super::contacts_icloud::status(&s.store),"google":google,"icloud":icloud},"paused":s.store.pause()?||!s.writes}))
         }
         "organizer_status"=>Ok(super::organizer::status(&s.store)),
         "organizer_configure"=>super::organizer::configure(&s.store,&a["settings"]),
@@ -463,14 +487,18 @@ async fn dispatch(s:Arc<App>,a:Value)->Result<Value>{
     }
 }
 fn response(status:StatusCode,v:Value)->Response{let mut r=(status,Json(v)).into_response();r.headers_mut().insert(header::CACHE_CONTROL,header::HeaderValue::from_static("private, no-store"));r.headers_mut().insert(header::VARY,header::HeaderValue::from_static("Origin, Cookie"));r}
+fn canonical_https_origin(origin:&str)->bool{reqwest::Url::parse(origin).is_ok_and(|u|u.scheme()=="https"&&u.host_str().is_some()&&u.username().is_empty()&&u.password().is_none()&&u.origin().ascii_serialization()==origin)}
 fn origin_allowed(origin:&str)->bool{
+    if !canonical_https_origin(origin){return false}
     #[cfg(test)]
     if origin=="https://auth-fixture.example.test"{return true}
     std::env::var("DASHBOARD_ORIGIN").ok().is_some_and(|v|v.split(',').map(str::trim).any(|x|!x.is_empty()&&x==origin))
 }
 async fn endpoint(State(s):State<Arc<App>>,h:HeaderMap,Json(a):Json<Value>)->Response{
     let _measure=super::telemetry::Measure::new(&super::telemetry::DASHBOARD);
-    let origin=h.get(header::ORIGIN).and_then(|v|v.to_str().ok()).unwrap_or("");
+    let mut origins=h.get_all(header::ORIGIN).iter();
+    let origin=origins.next().and_then(|v|v.to_str().ok()).unwrap_or("");
+    if origins.next().is_some(){return response(StatusCode::FORBIDDEN,json!({"error":"Origin non autorizzata"}))}
     if !origin_allowed(origin){return response(StatusCode::FORBIDDEN,json!({"error":"Origin non autorizzata"}))}
     let account=match s.store.owner_account(){Ok(a)=>a,Err(_)=>return response(StatusCode::SERVICE_UNAVAILABLE,json!({"error":"Accesso temporaneamente non disponibile"}))};
     let k=account.as_ref().map(|a|a.session_key.clone()).unwrap_or_else(||bootstrap_key(&s));
@@ -503,10 +531,12 @@ async fn endpoint(State(s):State<Arc<App>>,h:HeaderMap,Json(a):Json<Value>)->Res
             if emergency.is_none()&&!s.store.recovery_key_matches(&digest(code)).unwrap_or(false){return denied()}
         }
         let trusted=session||legacy||enrollment||action=="account_recover"||account.as_ref().is_some_and(|acc|device_trusted(&h,&acc.session_key,origin));
+        let lane_name=if trusted{"owner"}else{"password"};
         let lane=if trusted{&AUTH_OWNER_LANE}else{&AUTH_LANE};
         let Ok(mut lane)=lane.try_lock()else{return response(StatusCode::TOO_MANY_REQUESTS,json!({"error":"Riprova tra qualche secondo"}))};
         lane.retain(|t|t.elapsed()<std::time::Duration::from_secs(60));
         if lane.len()>=6{return response(StatusCode::TOO_MANY_REQUESTS,json!({"error":"Troppi tentativi. Riprova tra un minuto."}))}
+        if !s.store.reserve_auth_attempt(lane_name,chrono::Utc::now().timestamp_millis()).unwrap_or(false){return response(StatusCode::TOO_MANY_REQUESTS,json!({"error":"Troppi tentativi. Riprova tra un minuto."}))}
         lane.push(std::time::Instant::now());
         if action=="recovery_key_issue"{
             let Some(acc)=account else{return denied()};
@@ -514,7 +544,7 @@ async fn endpoint(State(s):State<Arc<App>>,h:HeaderMap,Json(a):Json<Value>)->Res
             let password=a["password"].as_str().unwrap_or("").to_owned();let previous=acc.session_key.clone();
             if !tokio::task::spawn_blocking(move||verify_password(&acc,&password)).await.unwrap_or(false){return denied()}
             return match s.store.issue_recovery_key(&previous,origin,session_token){
-                Ok(code)=>{lane.clear();response(StatusCode::OK,json!({"recovery_key":code,"single_use":true}))},
+                Ok(code)=>{let _=s.store.clear_auth_attempts(lane_name);lane.clear();response(StatusCode::OK,json!({"recovery_key":code,"single_use":true}))},
                 Err(_)=>denied()
             }
         }
@@ -556,7 +586,7 @@ async fn endpoint(State(s):State<Arc<App>>,h:HeaderMap,Json(a):Json<Value>)->Res
         // Re-read the current key: a stale login must not revoke a newly issued session.
         if key(&s).ok().as_deref()!=Some(next_key.as_str()){return denied()}
         let Ok(token)=s.store.dashboard_issue(origin,&next_key,old)else{return response(StatusCode::SERVICE_UNAVAILABLE,json!({"error":"Sessione non disponibile"}))};
-        lane.clear();
+        let _=s.store.clear_auth_attempts(lane_name);lane.clear();
         let mut r=response(StatusCode::OK,json!({"ok":true,"expires_in":TTL}));
         if let Ok(v)=header::HeaderValue::from_str(&format!("{COOKIE}={token}; Max-Age={TTL}; Path=/; Secure; HttpOnly; SameSite=Strict")){r.headers_mut().insert(header::SET_COOKIE,v);}
         // Short credentials require a separate high-entropy device credential.
@@ -781,5 +811,19 @@ pub fn routes(s:Arc<App>)->Router{Router::new().route("/operator",post(endpoint)
     assert!(!st.recovery_key_matches(&digest(&recovery)).unwrap());
     assert!(!st.recover_owner(&a,&b.session_key,&digest(&recovery),None).unwrap());
     assert!(!st.dashboard_valid(ORIGINS[0],&a.session_key,Some(&tok)).unwrap());
+ }
+}
+
+#[cfg(test)]mod v17_auth_boundary_tests{
+ use super::*;
+ #[test]fn attempt_budget_is_durable_and_lanes_are_isolated(){
+  let dir=tempfile::tempdir().unwrap();let path=dir.path().join("auth.sqlite");
+  {let st=Store::open(&path).unwrap();for i in 0..6{assert!(st.reserve_auth_attempt("password",100_000+i).unwrap());}assert!(!st.reserve_auth_attempt("password",100_006).unwrap());assert!(st.reserve_auth_attempt("owner",100_006).unwrap());assert!(st.reserve_auth_attempt("passkey",100_006).unwrap());}
+  let st=Store::open(&path).unwrap();assert!(!st.reserve_auth_attempt("password",100_007).unwrap());assert!(st.reserve_auth_attempt("owner",100_007).unwrap());st.clear_auth_attempts("owner").unwrap();assert!(!st.reserve_auth_attempt("password",100_008).unwrap());assert!(st.reserve_auth_attempt("password",160_006).unwrap());assert!(st.reserve_auth_attempt("invalid",160_007).is_err());
+ }
+ #[test]fn rejects_ambiguous_cookies_and_noncanonical_origins(){
+  let token="A".repeat(43);let mut h=HeaderMap::new();h.append(header::COOKIE,header::HeaderValue::from_str(&format!("__Host-copilot_session={token}")).unwrap());assert_eq!(cookie(&h),Some(token.as_str()));h.append(header::COOKIE,header::HeaderValue::from_str(&format!("__Host-copilot_session={token}")).unwrap());assert!(cookie(&h).is_none());
+  for bad in ["null","http://owner.example.test","https://owner.example.test/","https://owner.example.test/path","https://name@owner.example.test","https://owner.example.test?x=1","https://owner.example.test#x","https://OWNER.example.test"]{assert!(!canonical_https_origin(bad),"{bad}");}
+  assert!(canonical_https_origin("https://owner.example.test"));assert!(canonical_https_origin("https://owner.example.test:8443"));
  }
 }

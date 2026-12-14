@@ -120,10 +120,8 @@ impl Store {
         // A crash mid-dispatch is ambiguous. Never automatically repeat a WhatsApp write.
         sql_query("UPDATE dispatch SET state='unknown_no_retry' WHERE state='dispatching'").execute(&mut c)?;
         crate::live_queue::init(&mut c)?;
-        crate::system1::init(&mut c)?;
         crate::guardian::init(&mut c)?;
         crate::adaptive_feedback::init(&mut c)?;
-        crate::personal_decision::init(&mut c)?;
         crate::memory_backfill::init(&mut c)?;
         crate::bark::init(&mut c)?;
         crate::gemini_decisions::init(&mut c)?;
