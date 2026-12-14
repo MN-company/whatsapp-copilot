@@ -1,0 +1,476 @@
+{
+  "baseline": "v11.1",
+  "candidate": "v12-native-rc.1",
+  "tools": [
+    {
+      "name": "tool_search",
+      "state": "candidate",
+      "live_verified": false
+    },
+    {
+      "name": "read_plan",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "poll_results",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "whatsapp_privacy",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "sync_status",
+      "state": "candidate",
+      "live_verified": false
+    },
+    {
+      "name": "chat_settings_update",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "profile_about_update",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "typing_indicator",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "operation_status",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "gemini_draft_reply",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "interpret_media",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "reply_event_log",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "start_call",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "call_status",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "call_result",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "end_call",
+      "state": "candidate",
+      "live_verified": false
+    },
+    {
+      "name": "list_calls",
+      "state": "candidate",
+      "live_verified": false
+    },
+    {
+      "name": "voice_settings",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "voice_diagnostics",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "voice_preflight",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "extended_list_messages",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "extended_list_chats",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "extended_get_chat",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "extended_get_message_context",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "extended_send_message",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "extended_send_file",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "extended_send_audio_message",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "extended_list_all_contacts",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "extended_get_contact_context",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "extended_get_direct_chat_by_contact",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "extended_manage_nickname",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "extended_send_reaction",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "extended_edit_message",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "extended_delete_message",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "extended_get_group_info",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "extended_mark_read",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "extended_manage_group",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "extended_create_poll",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "extended_request_history",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "extended_set_presence",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "extended_subscribe_presence",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "extended_get_profile_picture",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "extended_get_blocklist",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "extended_manage_blocklist",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "extended_manage_newsletter",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "get_contact_chats",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "get_last_interaction",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "send_reply",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "send_status",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "reply_context",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "send_draft",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "upload_attachment",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "refresh_read_state",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "assistant_guide",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "assistant_inbox",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "conversation_context",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "prepare_reply",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "draft_status",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "cancel_draft",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "set_conversation_task",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "media_search",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "list_pending_actions",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "action_history",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "action_resolve",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "update_voice_settings",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "receive_status",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "backup_status",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "outbound_status",
+      "state": "candidate",
+      "live_verified": false
+    },
+    {
+      "name": "set_outbound_pause",
+      "state": "candidate",
+      "live_verified": false
+    },
+    {
+      "name": "icloud_calendar_discover",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "icloud_calendar_probe",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "icloud_calendar_status",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "google_calendar_status",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "google_calendar_connect",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "google_calendar_disconnect",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "conversation_settings",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "update_conversation_settings",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "resolve_contact",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "copilot_records",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "copilot_save",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "copilot_forget",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "memory_retrieve",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "knowledge_neighbors",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "system_diagnostics",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "document_extract",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "memory_history",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "stage_document",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "meeting_export",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "copilot_runtime",
+      "state": "candidate",
+      "live_verified": false
+    },
+    {
+      "name": "project_context",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "copilot_activity",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "connection_status",
+      "state": "candidate",
+      "live_verified": false
+    },
+    {
+      "name": "prepare_send",
+      "state": "candidate_partial",
+      "live_verified": false
+    },
+    {
+      "name": "download_media",
+      "state": "candidate_partial",
+      "live_verified": false
+    }
+  ]
+}

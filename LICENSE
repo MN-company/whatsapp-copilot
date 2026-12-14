@@ -1,3 +1,7 @@
+Licensing scope for the V17 source snapshot
+
+The existing MIT license below remains applicable to the previously MIT-licensed public code and to the public SDKs. Publication of newly distributed native V17 implementation files is not a new MIT or other open-source license grant. All rights not already granted are reserved pending a specific license decision. This notice does not modify third-party license obligations or prior license grants.
+
 MIT License
 
 Copyright (c) 2026 mnBrain

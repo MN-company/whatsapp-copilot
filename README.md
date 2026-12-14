@@ -27,12 +27,26 @@ Gemini handles reasoning and generation. Rust controls authorization and message
 
 ## Status
 
-**v17.0.0-rc.2** is the current release candidate. Public source distribution and end-to-end qualification are pending; the current public code is not the v17 installer.
+**v17.0.0-rc.2** is a release candidate. This is the native Rust source distribution, not a certified stable release or prebuilt server image. Pairing, real-account delivery, voice quality and full historical coverage still require acceptance testing.
+
+## Run your own instance
+
+Use a dedicated Linux host, Docker Compose v2, Python 3.10+ and a DNS name pointing to your host. Review the [self-host installation guide](docs/V17-SELFHOST.md), then run:
+
+```sh
+git clone https://github.com/MN-company/whatsapp-copilot.git
+cd whatsapp-copilot
+python3 scripts/setup_v15.py install --domain bea.example.com
+```
+
+The installer name is retained for compatibility. It generates independent secrets and a first-login code; outbound automation starts disabled. Optional Gemini processing uses your own API key. Never reuse another instance's credentials or state.
+
+See the [release qualification criteria](docs/V17-RELEASE-CLOSURE.md).
 
 ## Privacy
 
 Self-hosted, with optional external AI processing through Gemini. Automatic replies are opt-in. Full-history learning requires separate authorization and respects memory opt-outs.
 
-Bea uses an unofficial WhatsApp linked-device implementation and is not affiliated with Meta. Account and compatibility risks apply. The v17 source license is pending review.
+Bea uses an unofficial WhatsApp linked-device implementation and is not affiliated with Meta. Account and compatibility risks apply. The new native V17 source is published for inspection; no new open-source license grant is asserted. The SDKs retain their existing MIT licenses. See [LICENSE](LICENSE).
 
 [Releases](https://github.com/MN-company/whatsapp-copilot/releases) · [Issues](https://github.com/MN-company/whatsapp-copilot/issues)

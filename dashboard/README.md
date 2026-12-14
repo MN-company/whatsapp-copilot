@@ -1,3 +1,0 @@
-# Private operator console
-
-This is the owner's optional console, not the public docs site. Host these static files behind your own access controls. Configure your own same-origin /operator reverse proxy to your authenticated backend, and set DASHBOARD_ORIGIN to the exact HTTPS console origin on the backend. Set DASHBOARD_ACCESS_TOKEN (at least 32 characters) or configure the supported owner-specific Supabase authentication variables. Never embed tokens in static files or direct a new installation at someone else's backend. No production proxy configuration is distributed.

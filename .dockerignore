@@ -3,6 +3,9 @@
 **/.venv
 **/__pycache__
 **/store
+# Rust source modules are not runtime data; keep migration regression tests.
+!native/src/store/
+!native/src/store/**
 **/node_modules
 data
 state
@@ -14,3 +17,12 @@ private
 *.tar*
 site
 graphify-out
+**/target
+
+# Private per-instance configuration is never sent as build context.
+**/.env
+**/.env.*
+**/*.sqlite
+**/*.sqlite-*
+**/*.db
+**/*.db-*

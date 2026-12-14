@@ -1,0 +1,31 @@
+services:
+  bea:
+    build:
+      context: ../..
+      dockerfile: deploy/selfhost/Dockerfile
+    env_file: .env
+    restart: unless-stopped
+    volumes:
+      - bea-state:/data/v12
+    networks: [private]
+  gateway:
+    image: caddy:2.10.2-alpine
+    environment:
+      BEA_DOMAIN: ${BEA_DOMAIN:?Run the V15 setup first}
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ../../dashboard:/srv/dashboard:ro
+      - gateway-data:/data
+      - gateway-config:/config
+    networks: [private]
+    depends_on: [bea]
+networks:
+  private:
+volumes:
+  bea-state:
+  gateway-data:
+  gateway-config:
