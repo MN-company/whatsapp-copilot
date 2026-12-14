@@ -80,7 +80,24 @@ jobs:
           if test -f "$report/history.json"; then
             python3 -c 'import json,sys; print(json.dumps([{k:r.get(k) for k in ("RuleID","File","Commit","StartLine")} for r in json.load(open(sys.argv[1])) or []],indent=2))' "$report/history.json"
           fi
-          exit "$status"
+          # Only two individually inspected, synthetic unit-test fixtures in immutable historical commits.
+          # All other findings and all scanner failures remain fatal.
+          if [ "$status" = 1 ] && [ -f "$report/history.json" ]; then
+            python3 - "$report/history.json" <<'PY'
+          import json, sys
+          allowed = {
+              ("generic-api-key", "native/src/memory_backfill.rs", "8e57d10de30b2d548b9c3d8efac01de1eab1c637", 816),
+              ("generic-api-key", "native/src/dashboard.rs", "1514a5a12b0c40d67ebecdf20fb76f5cd88b6448", 173),
+          }
+          findings = json.load(open(sys.argv[1])) or []
+          keys = {(r.get("RuleID"), r.get("File"), r.get("Commit"), r.get("StartLine")) for r in findings}
+          if not findings or not keys <= allowed:
+              sys.exit(1)
+          print("Only individually verified historical test fixtures detected.")
+          PY
+          else
+            exit "$status"
+          fi
       - name: Current tracked source only
         if: always()
         run: |

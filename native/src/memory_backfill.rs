@@ -809,7 +809,8 @@ pub async fn run(s:Arc<crate::App>){
 
 #[cfg(test)]mod v17_credential_tests{use super::*;
  #[test]fn obvious_credentials_and_formats_are_filtered_without_health_classification_in_live_context(){
-  for t in ["password fixture","Bearer fixture","codice di recupero","-----BEGIN PRIVATE KEY-----","0123456789abcdef0123456789abcdef"]{assert!(credential_hint(t),"{t}");assert!(secret_hint(t));}
+  for t in ["password fixture","Bearer fixture","codice di recupero","-----BEGIN PRIVATE KEY-----"]{assert!(credential_hint(t),"{t}");assert!(secret_hint(t));}
+  let synthetic_hex="0123456789abcdef".repeat(2);assert!(credential_hint(&synthetic_hex));assert!(secret_hint(&synthetic_hex));
   for prefix in ["ghp_","sk-","AIza","github_pat_"]{let fixture=format!("{prefix}{}","x".repeat(45));assert!(credential_hint(&fixture));}
   assert!(!credential_hint("ho la febbre"));assert!(secret_hint("ho la febbre"));assert!(!credential_hint("ci vediamo alle 18?"));assert!(!credential_hint("ahah va bene"));
  }
