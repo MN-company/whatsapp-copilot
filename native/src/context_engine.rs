@@ -46,16 +46,16 @@ pub(crate) fn same_chat_recall(st:&crate::store::Store,chat:&str,ctx:&Value,q:&s
     if keys.is_empty(){return Ok(vec![])}
     let rows=ctx["messages"].as_array().into_iter().flatten().collect::<Vec<_>>();
     let seen=rows.iter().filter_map(|r|r["id"].as_str()).collect::<HashSet<_>>();
-    let Some(cutoff)=rows.iter().filter_map(|r|r["timestamp_ms"].as_str()?.parse::<i64>().ok()).min()else{return Ok(vec![])};
+    let Some(cutoff)=rows.iter().filter_map(|r|{let v=r["timestamp_ms"].as_i64().or_else(||r["timestamp_ms"].as_str()?.parse::<i64>().ok())?;Some(if v<100000000000{v.saturating_mul(1000)}else{v})}).min()else{return Ok(vec![])};
     while keys.len()<4{keys.push(keys[0])}
     let mut db=st.read()?;
     // Retain long-tail lexical hits, but SQLite lower() is ASCII-only by default.
     // A bounded second pool permits Unicode case folding in Rust. Never scan
     // other chats, and cap text materialized from SQLite.
-    let mut found=sql_query("SELECT m.id,substr(m.text,1,1600) AS content,m.timestamp AS stamp,m.own FROM messages m LEFT JOIN message_meta x ON x.chat=m.chat AND x.id=m.id WHERE m.chat=? AND CAST(m.timestamp AS INTEGER)<=? AND COALESCE(x.media_type,'')='' AND (instr(lower(m.text),?)>0 OR instr(lower(m.text),?)>0 OR instr(lower(m.text),?)>0 OR instr(lower(m.text),?)>0) ORDER BY CAST(m.timestamp AS INTEGER) DESC,m.rowid DESC LIMIT 80")
+    let mut found=sql_query("SELECT m.id,m.text AS content,CAST((CASE WHEN CAST(m.timestamp AS INTEGER)<100000000000 THEN CAST(m.timestamp AS INTEGER)*1000 ELSE CAST(m.timestamp AS INTEGER) END) AS TEXT) AS stamp,m.own FROM messages m LEFT JOIN message_meta x ON x.chat=m.chat AND x.id=m.id WHERE m.chat=? AND (CASE WHEN CAST(m.timestamp AS INTEGER)<100000000000 THEN CAST(m.timestamp AS INTEGER)*1000 ELSE CAST(m.timestamp AS INTEGER) END)<=? AND COALESCE(x.media_type,'')='' AND length(CAST(m.text AS BLOB))<=4000 AND (instr(lower(m.text),?)>0 OR instr(lower(m.text),?)>0 OR instr(lower(m.text),?)>0 OR instr(lower(m.text),?)>0) ORDER BY (CASE WHEN CAST(m.timestamp AS INTEGER)<100000000000 THEN CAST(m.timestamp AS INTEGER)*1000 ELSE CAST(m.timestamp AS INTEGER) END) DESC,m.rowid DESC LIMIT 80")
       .bind::<Text,_>(chat).bind::<BigInt,_>(cutoff).bind::<Text,_>(keys[0]).bind::<Text,_>(keys[1]).bind::<Text,_>(keys[2]).bind::<Text,_>(keys[3]).load::<HistoricalRow>(&mut *db)?;
     if keys.iter().any(|key|!key.is_ascii()){
-        found.extend(sql_query("SELECT m.id,substr(m.text,1,1600) AS content,m.timestamp AS stamp,m.own FROM messages m LEFT JOIN message_meta x ON x.chat=m.chat AND x.id=m.id WHERE m.chat=? AND CAST(m.timestamp AS INTEGER)<=? AND COALESCE(x.media_type,'')='' ORDER BY CAST(m.timestamp AS INTEGER) DESC,m.rowid DESC LIMIT 256")
+        found.extend(sql_query("SELECT m.id,m.text AS content,CAST((CASE WHEN CAST(m.timestamp AS INTEGER)<100000000000 THEN CAST(m.timestamp AS INTEGER)*1000 ELSE CAST(m.timestamp AS INTEGER) END) AS TEXT) AS stamp,m.own FROM messages m LEFT JOIN message_meta x ON x.chat=m.chat AND x.id=m.id WHERE m.chat=? AND (CASE WHEN CAST(m.timestamp AS INTEGER)<100000000000 THEN CAST(m.timestamp AS INTEGER)*1000 ELSE CAST(m.timestamp AS INTEGER) END)<=? AND COALESCE(x.media_type,'')='' AND length(CAST(m.text AS BLOB))<=4000 ORDER BY (CASE WHEN CAST(m.timestamp AS INTEGER)<100000000000 THEN CAST(m.timestamp AS INTEGER)*1000 ELSE CAST(m.timestamp AS INTEGER) END) DESC,m.rowid DESC LIMIT 256")
             .bind::<Text,_>(chat).bind::<BigInt,_>(cutoff).load::<HistoricalRow>(&mut *db)?);
     }
     drop(db);
@@ -153,7 +153,7 @@ pub fn reply_evidence(ctx:&Value,preferences:&Value)->Value{
     let mut style_ids=Vec::new();
     for row in ctx["style_examples"].as_array().into_iter().flatten(){
         if style_ids.len()>=4{break}
-        if row["is_from_me"]!=true||row["media_type"]!=""{continue}
+        if row["is_from_me"]!=true||row["media_type"]!=""||row["content"].as_str().is_some_and(crate::memory_backfill::credential_hint){continue}
         if let Some(id)=row["id"].as_str(){
             style_ids.push(id.to_owned());
             if !seen.insert(id.to_owned()){continue}
@@ -308,5 +308,15 @@ pub(crate) fn review_context(e:&Value,x:&Value)->Value{
   let ctx=json!({"messages":[{"id":"a","content":"password fixture","is_from_me":false,"media_type":""},{"id":"b","content":"ci vediamo domani","is_from_me":true,"media_type":""}]});
   assert!(query(&ctx).is_empty());let e=reply_evidence(&ctx,&json!({}));assert!(!e.to_string().contains("password fixture"));assert!(e.to_string().contains("ci vediamo domani"));
   assert!(model_facts(&[json!({"data":{"text":"Bearer fixture"}})]).is_empty());
+ }
+}
+
+#[cfg(test)]mod v17_recall_epoch_tests{
+ use super::*;use crate::store::{Store,Message};
+ #[test]fn mixed_epoch_never_recalls_future_rows_or_truncated_credentials(){
+  let st=Store::open(std::path::Path::new(":memory:")).unwrap();let chat="123@lid";
+  for (jid,id,ts,text) in [(chat,"old","1700000000","padova lezione".to_owned()),(chat,"future","1700000200","padova futuro".into()),(chat,"secret","1699999999000",format!("padova {} password fixture","a".repeat(1700))),("456@lid","foreign","1699999999","padova altro".into())]{st.ingest(Message{chat:jid.into(),id:id.into(),sender:jid.into(),timestamp:ts.into(),own:0,text}).unwrap();}
+  let ctx=json!({"chat_jid":chat,"messages":[{"id":"new","timestamp_ms":"1700000100000","content":"padova"}]});
+  let rows=same_chat_recall(&st,chat,&ctx,"padova").unwrap();assert_eq!(rows.len(),1);assert_eq!(rows[0]["id"],"old");
  }
 }

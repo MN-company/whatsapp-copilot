@@ -166,6 +166,10 @@ async fn probe_input(socket:&mut RawSocket,frames:&VecDeque<i16>)->Result<Value>
         tokio::time::sleep(Duration::from_millis(60)).await;
     }
     send(socket,json!({"realtimeInput":{"audioStreamEnd":true}})).await?;
+    // Legacy first_audio_ms includes streaming the input clip. Keep it for
+    // compatibility, but measure local receive after stream end separately.
+    let stream_ended=std::time::Instant::now();let input_stream_ms=started.elapsed().as_millis()as u64;
+    let mut first_after_end_ms=None;
     let mut transcript=String::new();let mut down=Downsample::default();let mut out=VecDeque::new();let mut first_audio_ms=None;
     let read=tokio::time::timeout(Duration::from_secs(8),async{
         while let Some(message)=socket.next().await{
@@ -175,7 +179,7 @@ async fn probe_input(socket:&mut RawSocket,frames:&VecDeque<i16>)->Result<Value>
                 if transcript.len()<1024{transcript.push_str(&t.chars().take(128).collect::<String>());}
             }
             probe_audio(&v,&mut down,&mut out)?;
-            if out.iter().any(|x|*x!=0)&&first_audio_ms.is_none(){first_audio_ms=Some(started.elapsed().as_millis() as u64);}
+            if out.iter().any(|x|*x!=0)&&first_audio_ms.is_none(){first_audio_ms=Some(started.elapsed().as_millis() as u64);first_after_end_ms=Some(stream_ended.elapsed().as_millis()as u64);}
             if v.pointer("/serverContent/turnComplete").and_then(Value::as_bool)==Some(true){return Ok::<_,anyhow::Error>(true)}
         }
         Ok(false)
@@ -185,7 +189,7 @@ async fn probe_input(socket:&mut RawSocket,frames:&VecDeque<i16>)->Result<Value>
     let output_verified=out.len()>=FRAME&&out.iter().any(|x|*x!=0);
     Ok(json!({"input_samples_16khz":samples.len(),"audio_input_verified":input_verified,
       "audio_response_verified":output_verified,"input_turn_completed":completed,
-      "duplex_provider_verified":input_verified&&output_verified&&completed,"first_audio_ms":first_audio_ms,
+      "duplex_provider_verified":input_verified&&output_verified&&completed,"first_audio_ms":first_audio_ms,"input_stream_ms":input_stream_ms,"first_audio_after_stream_end_ms":first_after_end_ms,"latency_scope":"local_receive_after_stream_end_buffered_provider_audio_possible",
       "failure_reason":if input_verified&&output_verified&&completed{Value::Null}else if read.is_err(){json!("realtime_input_timeout")}else{json!("realtime_input_not_verified")}}))
 }
 pub async fn preflight(store:&crate::store::Store,config:&Value)->Value{
@@ -256,12 +260,17 @@ impl Downsample {
         self.tail.drain(..n);Ok(())
     }
 }
-#[derive(Default)]struct VoiceStats{frames:u64,samples:u64,dropped:u64,interruptions:u64,resumes:u64,playout_backpressure:u64,expert_calls:u8,first_provider_audio_ms:Option<u64>,first_playout_ms:Option<u64>,peak_pending_samples:usize,flushed_samples:u64,turn_latency_samples:u64,turn_latency_sum_ms:u64,turn_latency_max_ms:u64,usage:Option<Value>}
+#[derive(Default)]struct VoiceStats{frames:u64,samples:u64,dropped:u64,interruptions:u64,resumes:u64,playout_backpressure:u64,expert_calls:u8,first_provider_audio_ms:Option<u64>,first_playout_ms:Option<u64>,peak_pending_samples:usize,flushed_samples:u64,turn_latency_samples:u64,turn_latency_sum_ms:u64,turn_latency_max_ms:u64,turn_latency_buckets:[u64;12],usage:Option<Value>}
+const VOICE_LATENCY_BUCKETS:[u64;11]=[250,500,750,1000,1500,2000,2500,3000,5000,10000,30000];
+impl VoiceStats{
+ fn observe_turn(&mut self,ms:u64){self.turn_latency_samples=self.turn_latency_samples.saturating_add(1);self.turn_latency_sum_ms=self.turn_latency_sum_ms.saturating_add(ms);self.turn_latency_max_ms=self.turn_latency_max_ms.max(ms);let i=VOICE_LATENCY_BUCKETS.iter().position(|b|ms<=*b).unwrap_or(11);self.turn_latency_buckets[i]=self.turn_latency_buckets[i].saturating_add(1);}
+ fn turn_quantile(&self,p:u64)->Option<u64>{if self.turn_latency_samples==0{return None}let target=self.turn_latency_samples.saturating_mul(p).saturating_add(99)/100;let mut n=0u64;for(i,v)in self.turn_latency_buckets.iter().enumerate(){n=n.saturating_add(*v);if n>=target{return VOICE_LATENCY_BUCKETS.get(i).copied()}}None}
+}
 struct VoiceReport{store:std::sync::Arc<crate::store::Store>,call_id:String,started:std::time::Instant,stats:VoiceStats,outcome:&'static str,failure:Option<&'static str>}
 impl Drop for VoiceReport{
  fn drop(&mut self){
     let st=&self.stats;
-    let _=self.store.dash_save(&format!("voice_stats:{}",self.call_id),&json!({"input_frames":st.frames,"input_samples":st.samples,"input_dropped":st.dropped,"interruptions":st.interruptions,"session_resumes":st.resumes,"bridge_completed":self.outcome=="completed","termination":self.outcome,"failure_reason":self.failure,"playout_backpressure":st.playout_backpressure,"expert_calls":st.expert_calls,"bridge_duration_ms":self.started.elapsed().as_millis() as u64,"first_provider_audio_ms":st.first_provider_audio_ms,"first_playout_ms":st.first_playout_ms,"peak_pending_audio_ms":st.peak_pending_samples as u64/16,"flushed_samples":st.flushed_samples,"turn_latency_samples":st.turn_latency_samples,"transcript_to_playout_mean_ms":if st.turn_latency_samples>0{Some(st.turn_latency_sum_ms/st.turn_latency_samples)}else{None},"transcript_to_playout_max_ms":if st.turn_latency_samples>0{Some(st.turn_latency_max_ms)}else{None},"provider_usage_last_snapshot":st.usage,"provider_usage_is_not_billing":true,"latency_scope":"local_bridge_not_remote_audibility"}));
+    let _=self.store.dash_save(&format!("voice_stats:{}",self.call_id),&json!({"input_frames":st.frames,"input_samples":st.samples,"input_dropped":st.dropped,"interruptions":st.interruptions,"session_resumes":st.resumes,"bridge_completed":self.outcome=="completed","termination":self.outcome,"failure_reason":self.failure,"playout_backpressure":st.playout_backpressure,"expert_calls":st.expert_calls,"bridge_duration_ms":self.started.elapsed().as_millis() as u64,"first_provider_audio_ms":st.first_provider_audio_ms,"first_playout_ms":st.first_playout_ms,"peak_pending_audio_ms":st.peak_pending_samples as u64/16,"flushed_samples":st.flushed_samples,"turn_latency_samples":st.turn_latency_samples,"transcript_to_playout_mean_ms":if st.turn_latency_samples>0{Some(st.turn_latency_sum_ms/st.turn_latency_samples)}else{None},"transcript_to_playout_max_ms":if st.turn_latency_samples>0{Some(st.turn_latency_max_ms)}else{None},"transcript_to_playout_p50_ms_upper":st.turn_quantile(50),"transcript_to_playout_p95_ms_upper":st.turn_quantile(95),"transcript_to_playout_p99_ms_upper":st.turn_quantile(99),"transcript_to_playout_over_30s":st.turn_latency_buckets[11],"turn_latency_reference":"last_nonempty_input_transcript_to_local_playout","provider_usage_last_snapshot":st.usage,"provider_usage_is_not_billing":true,"latency_scope":"local_bridge_not_remote_audibility"}));
  }
 }
 fn voice_failure_reason(message:&str)->&'static str{match message{"playout overflow"=>"playout_overflow","WhatsApp audio closed"=>"whatsapp_audio_closed","WhatsApp playout closed"=>"whatsapp_playout_closed","audio transport overloaded"=>"input_transport_overloaded","unexpected WhatsApp PCM frame"=>"invalid_input_frame","Gemini session unavailable"=>"provider_session_error","Gemini disconnected without resumable checkpoint"=>"provider_disconnected","Gemini resume budget exhausted"=>"resume_budget_exhausted","voice control congested"=>"voice_control_congested","unexpected audio rate"=>"unexpected_provider_audio_rate",_=>"voice_bridge_other"}}
@@ -404,7 +413,7 @@ async fn bridge_once(mut socket:RawSocket,source:&async_channel::Receiver<Vec<i1
                 let mut frame:Vec<i16>=pending.drain(..take).collect();
                 frame.resize(FRAME,0);
                 match sink.try_send(frame){
-                    Ok(())=>{if speech{stats.first_playout_ms.get_or_insert(started.elapsed().as_millis()as u64);if let Some(at)=last_input_transcript.take(){let ms=at.elapsed().as_millis()as u64;stats.turn_latency_samples+=1;stats.turn_latency_sum_ms+=ms;stats.turn_latency_max_ms=stats.turn_latency_max_ms.max(ms);}}},
+                    Ok(())=>{if speech{stats.first_playout_ms.get_or_insert(started.elapsed().as_millis()as u64);if let Some(at)=last_input_transcript.take(){let ms=at.elapsed().as_millis()as u64;stats.observe_turn(ms);}}},
                     Err(async_channel::TrySendError::Full(frame))=>{if speech{stats.playout_backpressure+=1;restore_unsent(&mut pending,frame,take);}},
                     Err(async_channel::TrySendError::Closed(_))=>bail!("WhatsApp playout closed"),
                 }
@@ -513,5 +522,14 @@ async fn bridge_once(mut socket:RawSocket,source:&async_channel::Receiver<Vec<i1
   assert!(!expert_route(false,Some("reason")).unwrap());
   assert!(expert_route(true,Some("decline")).is_err());
   assert!(expert_route(true,None).is_err());
+ }
+}
+
+#[cfg(test)]mod v17_voice_latency_tests{
+ use super::*;
+ #[test]fn percentiles_report_samples_and_overflow_without_claiming_remote_audibility(){
+  let mut st=VoiceStats::default();assert_eq!(st.turn_quantile(95),None);
+  for _ in 0..95{st.observe_turn(450)}for _ in 0..4{st.observe_turn(2600)}st.observe_turn(45000);
+  assert_eq!(st.turn_latency_samples,100);assert_eq!(st.turn_quantile(50),Some(500));assert_eq!(st.turn_quantile(95),Some(500));assert_eq!(st.turn_quantile(99),Some(3000));assert_eq!(st.turn_quantile(100),None);assert_eq!(st.turn_latency_buckets[11],1);
  }
 }

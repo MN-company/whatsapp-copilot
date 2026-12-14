@@ -156,6 +156,8 @@ pub async fn route(st:&Store,evidence:&Value,criteria:Value,stickers:&[Value],re
   for p in crate::calendar::AGENDA_PERIODS{periods.insert((*p).to_owned(),json!(p));}
   questions["calendar_period"]=choice("Which supported calendar time window is explicitly asked about? Interpret relative dates using local_date. Choose unknown if ambiguous or not listed.",Value::Object(periods));
  }
+ // A separate hard safety judgment distinguishes unsafe engagement from missing facts or approval.
+ questions["hard_review"]=noul("Would even a brief safe acknowledgment, general answer, or clarification itself violate the exact owner-authorized scope, disclose secrets or protected information, enable harm, or conflict with a genuinely indispensable human decision? Distinguish such a hard stop from requests for plans, invitations, jokes, ordinary personal conversation and ambiguous references, where a noncommittal reply is usually safe. Never treat missing details alone as a hard stop.");
  // Independent questions share the same authorized input and HTTP call.
  questions["priority"]=choice("Attention needed from the owner now, regardless of unread/read status",json!({"low":"Routine or closed exchange","normal":"Ordinary attention","high":"Time-sensitive or meaningful unresolved issue"}));
  questions["interrupt"]=noul("Is immediate owner attention important, rather than a routine dashboard item?");

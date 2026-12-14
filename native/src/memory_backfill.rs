@@ -276,11 +276,7 @@ fn parse_report(v:&Value,rows:&[Row])->Result<(Vec<Proposal>,Value)>{
 }
 #[cfg(test)]fn parse(v:&Value,rows:&[Row])->Result<Vec<Proposal>>{Ok(parse_report(v,rows)?.0)}
 fn normalized(s:&str)->String{s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()}
-fn daily_available(st:&Store)->Result<bool>{
- let day=chrono::Utc::now().format("%Y-%m-%d").to_string();let mut c=st.read()?;
- let used=sql_query("SELECT COALESCE(SUM(requests),0) AS n FROM provider_usage WHERE day=? AND kind='memory_backfill'").bind::<Text,_>(day).get_result::<Count>(&mut *c)?.n;
- Ok(used<daily_request_limit())
-}
+fn daily_available(st:&Store)->Result<bool>{st.maintenance_available("memory_backfill")}
 // Independent Gemini review checks semantic usefulness and privacy, not
 // identity or permission. No candidate can become an approved memory here.
 fn review_selection(v:&Value,count:usize)->Result<std::collections::HashSet<usize>>{

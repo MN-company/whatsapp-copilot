@@ -77,6 +77,7 @@ impl Store {
         sql_query("CREATE TABLE IF NOT EXISTS messages(chat TEXT NOT NULL,id TEXT NOT NULL,sender TEXT NOT NULL,timestamp TEXT NOT NULL,own INTEGER NOT NULL,text TEXT NOT NULL,PRIMARY KEY(chat,id))").execute(&mut c)?;
         sql_query("CREATE INDEX IF NOT EXISTS messages_recent ON messages(chat,timestamp DESC)").execute(&mut c)?;
         sql_query("CREATE INDEX IF NOT EXISTS messages_numeric_recent ON messages(chat,CAST(timestamp AS INTEGER) DESC,id DESC)").execute(&mut c)?;
+        sql_query("CREATE INDEX IF NOT EXISTS v17_messages_chronology ON messages(chat,(CASE WHEN CAST(timestamp AS INTEGER)<100000000000 THEN CAST(timestamp AS INTEGER)*1000 ELSE CAST(timestamp AS INTEGER) END) DESC,id DESC)").execute(&mut c)?;
         sql_query("CREATE TABLE IF NOT EXISTS dispatch(request_id TEXT PRIMARY KEY,state TEXT NOT NULL,remote_id TEXT NOT NULL DEFAULT '')").execute(&mut c)?;
         sql_query("CREATE TABLE IF NOT EXISTS dispatch_bindings(request_id TEXT PRIMARY KEY,fingerprint TEXT NOT NULL)").execute(&mut c)?;
         sql_query("CREATE TABLE IF NOT EXISTS message_meta(chat TEXT NOT NULL,id TEXT NOT NULL,sender_name TEXT NOT NULL DEFAULT '',media_type TEXT NOT NULL DEFAULT '',filename TEXT NOT NULL DEFAULT '',PRIMARY KEY(chat,id))").execute(&mut c)?;
@@ -162,7 +163,7 @@ impl Store {
     }
     pub fn recent(&self,chat:&str,limit:i32)->Result<Vec<Message>> {
         let mut c=self.read().map_err(|_|anyhow::anyhow!("store unavailable"))?;
-        Ok(sql_query("SELECT chat,id,sender,timestamp,own,text FROM messages WHERE chat=? ORDER BY CAST(timestamp AS INTEGER) DESC,id DESC LIMIT ?")
+        Ok(sql_query("SELECT chat,id,sender,timestamp,own,text FROM messages WHERE chat=? ORDER BY (CASE WHEN CAST(timestamp AS INTEGER)<100000000000 THEN CAST(timestamp AS INTEGER)*1000 ELSE CAST(timestamp AS INTEGER) END) DESC,id DESC LIMIT ?")
             .bind::<Text,_>(chat).bind::<Integer,_>(limit.clamp(1,100)).load(&mut *c)?)
     }
     pub fn claim_bound(&self,id:&str,fingerprint:&str)->Result<bool>{

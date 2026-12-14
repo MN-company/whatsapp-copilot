@@ -60,6 +60,15 @@ fn daily_limit()->i64{std::env::var("V12_GEMINI_DAILY_REQUESTS").ok().and_then(|
 fn maintenance_limit(max:i64)->i64{max-((max+4)/5)}
 fn budget_limit(kind:&str,max:i64)->i64{if matches!(kind,"memory_backfill"|"embedding_index"|"learning"){maintenance_limit(max)}else{max}}
 impl Store{
+    // Cheap preflight for maintenance only. Atomic reserve remains authoritative.
+    pub(crate) fn maintenance_available(&self,kind:&str)->Result<bool>{
+        ensure!(matches!(kind,"memory_backfill"|"embedding_index"|"learning"),"invalid maintenance kind");
+        let day=chrono::Utc::now().format("%Y-%m-%d").to_string();let mut c=self.read()?;
+        let n=sql_query("SELECT COALESCE(SUM(requests),0) AS n FROM provider_usage WHERE day=?").bind::<Text,_>(&day).get_result::<Count>(&mut *c)?.n;
+        if n>=maintenance_limit(daily_limit()){return Ok(false)}
+        if kind=="memory_backfill"{let n=sql_query("SELECT COALESCE(SUM(requests),0) AS n FROM provider_usage WHERE day=? AND kind='memory_backfill'").bind::<Text,_>(&day).get_result::<Count>(&mut *c)?.n;return Ok(n<crate::memory_backfill::daily_request_limit())}
+        Ok(true)
+    }
     pub fn provider_reserve(&self,kind:&str,units:i64)->Result<()>{
         ensure!((1..=64).contains(&units),"invalid provider units");
         let max=daily_limit();
@@ -99,4 +108,18 @@ impl Store{
 
 #[cfg(test)]mod v17_latency_tests{use super::*;
  #[test]fn persisted_percentiles_survive_reopen(){let dir=tempfile::tempdir().unwrap();let path=dir.path().join("meter.sqlite");{let st=Store::open(&path).unwrap();for i in 0..100{record(&st,"fixture","autopilot",None,if i<95{300}else{2000});}}let st=Store::open(&path).unwrap();let r=latency_status(&st).unwrap();assert_eq!(r["by_kind_model"][0]["samples"],100);assert_eq!(r["by_kind_model"][0]["p50_ms_upper"],300);assert_eq!(r["by_kind_model"][0]["p95_ms_upper"],300);assert_eq!(r["by_kind_model"][0]["p99_ms_upper"],2500);assert!(quantile(&[(i64::MAX,1)],99).is_none());}
+}
+
+#[cfg(test)]mod v17_maintenance_preflight_tests{
+ use super::*;
+ #[test]fn preflight_preserves_interactive_reserve_without_charging(){
+  let st=Store::open(std::path::Path::new(":memory:")).unwrap();
+  let day=chrono::Utc::now().format("%Y-%m-%d").to_string();
+  {let mut c=st.0.lock().unwrap();sql_query("INSERT INTO provider_usage(day,kind,requests) VALUES(?,'fixture',?)").bind::<Text,_>(&day).bind::<BigInt,_>(maintenance_limit(daily_limit())).execute(&mut *c).unwrap();}
+  for k in ["learning","memory_backfill","embedding_index"]{assert!(!st.maintenance_available(k).unwrap());}
+  assert!(st.maintenance_available("autopilot").is_err());
+  assert_eq!(st.provider_usage().unwrap()["reserved_provider_requests"],maintenance_limit(daily_limit()));
+  assert!(st.provider_reserve("learning",1).is_err());
+  if daily_limit()>maintenance_limit(daily_limit()){st.provider_reserve("autopilot",1).unwrap();}
+ }
 }

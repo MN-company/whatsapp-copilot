@@ -29,3 +29,7 @@ The shared native source revision has passed 317 Rust tests and the isolated loc
 The merged production revision passed 318 Rust tests, including bounded conversational routing before owner escalation. No dispatch or disclosure permissions were loosened.
 
 Production media-hardening revision qualified with 318 Rust tests and successful unprivileged runtime socket/write denial and synthetic WAV/Opus roundtrip. The sandbox restricts write and network operations, not all read-only filesystem access. The portable image requires the same runtime probes.
+
+## Qualified consolidation candidate
+
+The shared native source revision passed isolated qualification with 329 Rust tests, zero failures, SDK tests and additional locked feature checks. It normalizes mixed timestamp units for chronological retrieval, invalidates feedback on source revision, journals learning terminal outcomes, isolates group style measurements, distinguishes abstention causes, improves voice timing measurement and rejects unsafe or ambiguous calendar routing. The adaptive debounce remains optional. Public Bark links retain installation-specific origins. Full live-account acceptance, historical coverage and measured independent quality targets remain open. No budget or outbound grant change.

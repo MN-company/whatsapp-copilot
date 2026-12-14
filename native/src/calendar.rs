@@ -268,8 +268,13 @@ pub fn agenda_period(text:&str)->Option<&'static str>{
     let t=lower.split_whitespace().collect::<Vec<_>>().join(" ");
     let asks_owner=["cosa fai","che fai","che cosa fai","programmi hai","hai lezione","finisci lezione","hai impegni","sei libero","sei libera","quando sei liber","quando puoi","ti va","ti andrebbe","ti invito","ti inviterei","puoi venire","riesci a venire","ci sei","what are you doing","are you free","do you have class","your plans","com è andata oggi","com'è andata oggi"].iter().any(|q|t.contains(q));
     if !asks_owner{return None}
-    for (word,period) in [("prossima settimana","next_week"),("settimana prossima","next_week"),("questa settimana","this_week"),("fine settimana","weekend"),("weekend","weekend"),("domani","tomorrow"),("tomorrow","tomorrow"),("lunedì","monday"),("martedì","tuesday"),("mercoledì","wednesday"),("giovedì","thursday"),("venerdì","friday"),("sabato","saturday"),("domenica","sunday"),("oggi","today"),("today","today"),("stasera","today")]{if t.contains(word){return Some(period)}}
-    None
+    let mut matched=None;
+    for (word,period) in [("prossima settimana","next_week"),("settimana prossima","next_week"),("questa settimana","this_week"),("fine settimana","weekend"),("weekend","weekend"),("domani","tomorrow"),("tomorrow","tomorrow"),("lunedì","monday"),("martedì","tuesday"),("mercoledì","wednesday"),("giovedì","thursday"),("venerdì","friday"),("sabato","saturday"),("domenica","sunday"),("oggi","today"),("today","today"),("stasera","today")]{
+        if format!(" {t} ").contains(&format!(" {word} ")){
+            if matched.is_some_and(|p|p!=period){return None}matched=Some(period);
+        }
+    }
+    matched
 }
 fn period_dates(today:NaiveDate,period:&str)->Result<(NaiveDate,NaiveDate)>{
     let weekday=today.weekday().num_days_from_monday() as i64;

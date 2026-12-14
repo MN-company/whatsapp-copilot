@@ -8,7 +8,7 @@ use serde_json::{Value,json};
 use std::collections::HashSet;
 const DEBOUNCE_MS:i64=15_000;
 fn adaptive_enabled()->bool{std::env::var("V17_ADAPTIVE_DEBOUNCE").as_deref()==Ok("1")}
-fn quiet_delay(text:&str,count:i64,media:&str)->i64{if !media.is_empty()||count>1{return DEBOUNCE_MS}let t=text.trim();if t.ends_with('?')&&t.split_whitespace().count()>=5{5000}else{DEBOUNCE_MS}}
+fn quiet_delay(text:&str,count:i64,media:&str)->i64{if !media.is_empty()||count!=1||crate::memory_backfill::credential_hint(text){return DEBOUNCE_MS}let t=text.trim();if t.ends_with('?')&&t.split_whitespace().count()>=5{5000}else{DEBOUNCE_MS}}
 pub const FRESH_MS:i64=300_000;
 // Rolling, per-chat handover. Never mutate the owner's permanent automation policy.
 pub const OWNER_QUIET_MS:i64=180_000;
@@ -115,7 +115,7 @@ impl Store{
                 if adaptive_enabled(){
                     #[derive(QueryableByName)]struct Input{#[diesel(sql_type=Text)]content:String,#[diesel(sql_type=Text)]media:String,#[diesel(sql_type=BigInt)]n:i64}
                     let input=sql_query("SELECT COALESCE(m.text,'') AS content,COALESCE(x.media_type,'') AS media,(SELECT COUNT(*) FROM live_jobs k WHERE k.chat=? AND k.state='queued') AS n FROM messages m LEFT JOIN message_meta x ON x.chat=m.chat AND x.id=m.id WHERE m.chat=? AND m.id=?").bind::<Text,_>(&row.chat).bind::<Text,_>(&row.chat).bind::<Text,_>(&row.id).load::<Input>(c)?.pop();
-                    let delay=input.map(|v|quiet_delay(&v.content,v.n,&v.media)).unwrap_or(DEBOUNCE_MS);
+                    let delay=if crate::autopilot::private_chat(&row.chat){input.map(|v|quiet_delay(&v.content,v.n,&v.media)).unwrap_or(DEBOUNCE_MS)}else{DEBOUNCE_MS};
                     let last=sql_query("SELECT COALESCE(MAX(queued_ms),0) AS n FROM live_jobs WHERE chat=? AND state='queued'").bind::<Text,_>(&row.chat).get_result::<Count>(c)?.n;
                     if last>t-delay{continue}
                 }
@@ -400,7 +400,7 @@ mod guardian_finalization_tests {
 #[cfg(test)]mod group_queue_tests{use super::*;
 #[test]fn group_queue_requires_verified_ingress_and_durable_exact_target(){let st=Store::open(std::path::Path::new(":memory:")).unwrap();let t=now();let j=Job{chat:"123@g.us".into(),id:"a".into(),timestamp_ms:t};assert!(!st.enqueue_live(&j).unwrap());assert!(!st.enqueue_group_live(&j).unwrap());{let mut c=st.0.lock().unwrap();sql_query("INSERT INTO group_directory(jid,subject) VALUES('123@g.us','fixture')").execute(&mut *c).unwrap();sql_query("INSERT INTO conversation_policies(chat,payload) VALUES(?,?)").bind::<Text,_>(&j.chat).bind::<Text,_>(json!({"mode":"automatic","scope":crate::autopilot::GROUP_SCOPE,"allow_freeform":true,"confirmed_by_user":true,"paused":false,"activated_ms":t-1000}).to_string()).execute(&mut *c).unwrap();}assert!(st.enqueue_group_live(&j).unwrap());assert!(!st.group_target_verified(&j).unwrap());{let mut c=st.0.lock().unwrap();sql_query("UPDATE live_jobs SET queued_ms=queued_ms-16000").execute(&mut *c).unwrap();}assert_eq!(st.queue_claim(&HashSet::new(),1,true).unwrap().len(),1);assert!(st.group_target_verified(&j).unwrap());st.queue_finish(&j).unwrap();assert!(!st.group_target_verified(&j).unwrap());}}
 
-#[cfg(test)]mod v17_debounce_tests{use super::*;#[test]fn only_standalone_full_questions_accelerate(){assert_eq!(quiet_delay("a che ora ci vediamo domani?",1,""),5000);assert_eq!(quiet_delay("a che ora ci vediamo domani?",2,""),DEBOUNCE_MS);assert_eq!(quiet_delay("a che ora ci vediamo domani?",1,"audio"),DEBOUNCE_MS);assert_eq!(quiet_delay("ma quindi",1,""),DEBOUNCE_MS);}}
+#[cfg(test)]mod v17_debounce_tests{use super::*;#[test]fn only_standalone_full_questions_accelerate(){assert_eq!(quiet_delay("a che ora ci vediamo domani?",1,""),5000);assert_eq!(quiet_delay("a che ora ci vediamo domani?",2,""),DEBOUNCE_MS);assert_eq!(quiet_delay("a che ora ci vediamo domani?",1,"audio"),DEBOUNCE_MS);assert_eq!(quiet_delay("ma quindi",1,""),DEBOUNCE_MS);assert_eq!(quiet_delay("qual è il tuo password di accesso?",1,""),DEBOUNCE_MS);assert_eq!(quiet_delay("a che ora ci vediamo domani?",0,""),DEBOUNCE_MS);}}
 
 #[cfg(test)]mod v17_queue_stress_tests{
  use super::*;
