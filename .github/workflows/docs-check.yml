@@ -1,0 +1,30 @@
+name: Documentation checks
+on:
+  push:
+    paths:
+      - 'docs-site/**'
+      - 'native/Cargo.toml'
+      - 'native/mcp-catalog.json'
+      - 'native/src/mcp.rs'
+      - 'sdk/**/README.md'
+      - '.github/workflows/docs-check.yml'
+  pull_request:
+    paths:
+      - 'docs-site/**'
+      - 'native/Cargo.toml'
+      - 'native/mcp-catalog.json'
+      - 'native/src/mcp.rs'
+      - 'sdk/**/README.md'
+      - '.github/workflows/docs-check.yml'
+permissions:
+  contents: read
+jobs:
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: node --version
+      - run: npm test
+        working-directory: docs-site
