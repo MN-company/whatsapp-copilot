@@ -89,10 +89,10 @@ async fn evaluate_inner(st:&Store,kind:&str,input:&Value,questions:Value,timeout
  let input=input.to_string();
  ensure!(input.len()<=100_000&&questions.as_object().is_some_and(|q|!q.is_empty()&&q.len()<=64),"provider_configuration");
  let input=if let Some(block)=image{ensure!(block["type"]=="image"&&matches!(block["mime_type"].as_str(),Some("image/png"|"image/jpeg"|"image/webp"))&&block["data"].as_str().is_some_and(|s|!s.is_empty()&&s.len()<=2_666_668),"provider_configuration");json!([{"type":"text","text":input},block])}else{json!(input)};
- let key=std::env::var("GEMINI_API_KEY").context("provider_configuration")?;
+ let key=crate::credentials::var("GEMINI_API_KEY").context("provider_configuration")?;
  ensure!(timeout>=Duration::from_secs(1),"provider_timeout");
  let permit=if recovery{crate::provider_circuit::Permit::acquire_recovery(MODEL)?}else{crate::provider_circuit::Permit::acquire(MODEL)?};
- st.provider_reserve(kind,1).context("provider_budget")?;
+ let attempt=st.provider_reserve_model(kind,Some(MODEL),1).context("provider_budget")?;
  let day=chrono::Utc::now().format("%Y-%m-%d").to_string();
  meter(st,&day,kind,1,questions.as_object().map_or(0,|q|q.len()) as i64,0,0,1)?;
  CALLS.fetch_add(1,Ordering::Relaxed);
@@ -112,6 +112,7 @@ async fn evaluate_inner(st:&Store,kind:&str,input:&Value,questions:Value,timeout
  if !metered{crate::provider_budget::record(st,MODEL,kind,None,started.elapsed().as_millis() as u64);}
  permit.finish(match &result{Ok(_)=>crate::provider_circuit::Outcome::Success,Err(e)=>crate::provider_circuit::classify(&e.to_string())});
  let _=meter(st,&day,kind,0,0,if result.is_ok(){1}else{0},reported.unwrap_or(0).min(i64::MAX as u64) as i64,if reported.is_some(){-1}else{0});
+ crate::cost_ledger::reconcile(st,attempt.as_deref(),None)?;
  result
 }
 fn probe_questions()->Value{

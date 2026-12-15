@@ -263,6 +263,10 @@ async fn dispatch(s:Arc<App>,a:Value)->Result<Value>{
             let root=s.root.clone();
             tokio::task::spawn_blocking(move||crate::integrators::admin(&root,&a,chrono::Utc::now().timestamp())).await?
         }
+        "blind_review_next"=>super::adaptive_feedback::blind_next(&s.store),
+        "blind_review_metrics"=>super::adaptive_feedback::blind_metrics(&s.store),
+        "blind_review_evaluate"=>{ensure!(a["confirmed"]==true,"explicit evaluation required");super::adaptive_feedback::blind_evaluate(&s,&jid(&a)?,a["mid"].as_str().context("message required")?,a["revision"].as_str().context("revision required")?).await},
+        "blind_review_save"=>super::adaptive_feedback::blind_save(&s.store,&jid(&a)?,a["mid"].as_str().context("message required")?,a["revision"].as_str().context("revision required")?,a["label"].as_str().context("label required")?,a["expected_reply"].as_str().unwrap_or("")),
         "decision_feedback_save"=>{
             let chat=jid(&a)?;
             let mid=a["mid"].as_str().context("message required")?;
@@ -340,6 +344,7 @@ async fn dispatch(s:Arc<App>,a:Value)->Result<Value>{
             }).await??;
             let mut local=local;if q.len()<=128{if let Ok(r)=rpc(&s,"resolve_contact",json!({"query":q,"limit":20})).await{local["contacts"]=r["contacts"].clone();local["contact_ambiguous"]=r["ambiguous"].clone();}}local["media"]=rpc(&s,"media_search",json!({"query":q,"limit":20})).await.unwrap_or_else(|_|json!({"unavailable":true}));Ok(local)
         }
+        "memory_scope"=>{ensure!(a["confirmed"]==true,"explicit scope confirmation required");let k=a["kind"].as_str().context("memory kind required")?;let id=a["record_id"].as_str().context("record required")?;let scope=a["scope"].as_str().context("scope required")?;let r=s.store.memory_scope(k,id,&a["expected_data"],scope)?;super::events::publish("memory");Ok(r)}
         "memory_grant"=>{ensure!(a["confirmed"]==true,"explicit confirmation required");let k=a["kind"].as_str().context("memory kind required")?;let id=a["record_id"].as_str().context("record required")?;let permit=a["permit"].as_bool().context("permit required")?;let r=s.store.memory_grant(k,id,&a["expected_data"],permit)?;super::events::publish("memory");Ok(r)}
         "memory_review_groups"=>{let q=a["query"].as_str().filter(|v|!v.is_empty()&&v.len()<=160);let mut out=s.store.memory_review_groups(q,a["filter"].as_str().unwrap_or("all"),a["page"].as_i64().unwrap_or(0))?;out["status"]=s.store.memory_status()?;out["acquisition"]=crate::memory_backfill::status();Ok(out)}
         "memory_review_list"=>{
@@ -355,9 +360,9 @@ async fn dispatch(s:Arc<App>,a:Value)->Result<Value>{
         "memory_preview"=>{ensure!(a["confirmed"]==true,"explicit owner memory preview required");crate::memory_backfill::preview(&s,&jid(&a)?).await},
         "memory_review_save"=>{let k=a["kind"].as_str().filter(|k|matches!(*k,"memory"|"correction")).context("invalid memory kind")?;let id=a["record_id"].as_str();let decision=a["decision"].as_str().context("decision required")?;let data=match decision{
             "confirm"=>{ensure!(id.is_some(),"record required");json!({"confirmed_by_user":true,"shareable":false})},
-            "confirm_use"=>{ensure!(id.is_some()&&a["confirmed"]==true,"explicit exact-chat use approval required");let old=&a["expected_data"];let chat=old["chat_jid"].as_str().context("memory chat required")?;ensure!(old["status"]=="active"&&(crate::autopilot::private_chat(chat)||crate::autopilot::group_chat(chat)),"active exact-chat memory required");if crate::autopilot::group_chat(chat){let p=s.store.policy(chat)?;ensure!(p["confirmed_by_user"]==true&&p["learn_memory"]==true,"group memory permission required");}json!({"confirmed_by_user":true,"shareable":true,"allowed_chat_jids":[chat]})},
+            "confirm_use"=>{ensure!(id.is_some()&&a["confirmed"]==true,"explicit exact-chat use approval required");let old=&a["expected_data"];let chat=old["chat_jid"].as_str().context("memory chat required")?;ensure!(old["status"]=="active"&&(crate::autopilot::private_chat(chat)||crate::autopilot::group_chat(chat)),"active exact-chat memory required");if crate::autopilot::group_chat(chat){let p=s.store.policy(chat)?;ensure!(p["confirmed_by_user"]==true&&p["learn_memory"]==true,"group memory permission required");}json!({"confirmed_by_user":true,"shareable":true,"owner_global":false,"allowed_chat_jids":[chat]})},
             "retract"=>{ensure!(id.is_some(),"record required");json!({"status":"retracted","shareable":false})},
-            "save"=>{let text=a["text"].as_str().map(str::trim).filter(|v|!v.is_empty()&&v.len()<=8000).context("memory text required")?;json!({"text":text,"confirmed_by_user":true,"shareable":false,"status":"active"})},
+            "save"=>{let text=a["text"].as_str().map(str::trim).filter(|v|!v.is_empty()&&v.len()<=8000).context("memory text required")?;if id.is_none()&&k=="memory"{json!({"text":text,"subject":"owner","subject_name":"Owner","confirmed_by_user":true,"shareable":false,"status":"active"})}else{json!({"text":text,"confirmed_by_user":true,"shareable":false,"status":"active"})}},
             _=>bail!("invalid review decision")};
             let expected=if id.is_some(){Some((a["expected_updated_ms"].as_i64().context("memory revision required")?,a.get("expected_data").context("memory snapshot required")?))}else{None};
             let r=s.store.save_record_checked(k,id,data,expected)?;super::events::publish("memory");Ok(r)}
@@ -375,6 +380,50 @@ async fn dispatch(s:Arc<App>,a:Value)->Result<Value>{
         }
         "pause_all"=>{let p=a["paused"].as_bool().context("invalid pause")?;if !p{ensure!(s.writes&&super::autopilot::enabled(),"automation disabled in runtime");}s.store.set_pause(p)?;Ok(json!({"ok":true}))}
         "reply_feed"|"events"=>{let j=if a["jid"].is_string(){Some(jid(&a)?)}else{None};Ok(json!(s.store.dash_feed(j.as_deref(),j.is_none())?))}
+        "v18_initiatives"=>crate::proactive::status(&s.store,a["limit"].as_i64().unwrap_or(30),chrono::Utc::now().timestamp_millis()),
+        "v18_initiative_dismiss"=>{ensure!(a["confirmed"]==true,"explicit dismissal required");crate::proactive::dismiss(&s.store,a["work_id"].as_str().context("work required")?,a["source_revision"].as_i64().context("revision required")?)},
+        "v18_command_status"=>Ok(json!({"self_chat_enabled":crate::organizer::self_enabled(),"commands":["/help","/status","/memory","/why","/start","/stop","/pause","/forget"],"registry":crate::command_engine::catalog_for(&s.store)?,"conversational_focus_minutes":10,"explicit_send_confirmation":true,"voice_draft_instruction":true,"captioned_attachment_draft":true,"typed_confirmation_only":true,"forget_enabled":true,"third_party_actions_require_confirmation":true})),
+        "v18_free_reactive_status"=>crate::free_provider::reactive_status(&s.store),
+        "v18_free_reactive_save"=>{ensure!(a["confirmed"]==true,"explicit owner provider and exact chat approval required");crate::free_provider::configure_reactive(&s.store,&a).await},
+        "v18_free_hold_clear"=>{ensure!(a["confirmed"]==true,"explicit owner cost review required");crate::free_provider::clear_cost_hold(&s.store,&a["expected"])},
+        "v18_free_models_status"=>crate::free_provider::status(&s.store),
+        "v18_free_models_save"=>{ensure!(a["confirmed"]==true,"explicit owner provider and privacy approval required");crate::free_provider::configure(&s.store,a["expected_revision"].as_i64().context("revision required")?,a["enabled"].as_bool().context("enabled required")?,&a["candidates"],&a["extractor"],&a["reviewer"]).await},
+        "v18_extensions_status"=>crate::command_engine::extension_status(&s.store),
+        "v18_extensions_save"=>{ensure!(a["confirmed"]==true,"explicit owner extension configuration required");crate::command_engine::save_extensions(&s.store,&a["extensions"],a["expected_revision"].as_i64().context("revision required")?)},
+        "v18_benchmark_runs"=>crate::model_benchmark::runs(&s.store),
+        "v18_benchmark_start"=>{ensure!(a["confirmed"]==true,"explicit synthetic benchmark required");crate::model_benchmark::start_run(&s.store,a["model"].as_str().context("model required")?)},
+        "v18_benchmark_progress"=>crate::model_benchmark::progress(&s.store,a["run_id"].as_str().context("run required")?),
+        "v18_benchmark_advance"=>{ensure!(a["confirmed"]==true,"explicit synthetic benchmark required");crate::model_benchmark::advance(&s.store,a["run_id"].as_str().context("run required")?).await},
+        "v18_benchmark_catalog"=>crate::model_benchmark::catalog(&s.store),
+        "v18_benchmark_run"=>{ensure!(a["confirmed"]==true,"explicit synthetic benchmark required");let slot=a["slot"].as_u64().context("model slot required")? as usize;let offset=a["offset"].as_u64().context("offset required")? as usize;let limit=a["limit"].as_u64().unwrap_or(1) as usize;crate::model_benchmark::run(&s.store,slot,offset,limit).await},
+        "v18_memory_schedule"=>crate::memory_backfill::batch_schedule(&s.store),
+        "v18_memory_schedule_save"=>{ensure!(a["confirmed"]==true,"explicit owner schedule required");crate::memory_backfill::save_batch_schedule(&s.store,&a["window"])},
+        "v18_release_status"=>{
+            let costs=s.store.v18_cost_status()?;
+            let vault=crate::credentials::status();
+            let calendar=rpc(&s,"icloud_calendar_status",json!({})).await.unwrap_or(Value::Null);
+            let benchmark=crate::model_benchmark::catalog(&s.store).unwrap_or(Value::Null);
+            Ok(json!({"api_version":18,"release_ready":false,"channel":"development","vault_ready":vault["vault_ready"]==true,"budget_configured":costs["configured"]==true,"memory_free_only":crate::free_provider::free_only_for(&s.store).unwrap_or(true),"self_chat_enabled":crate::organizer::self_enabled(),"icloud_verified":calendar["live_verified"]==true,"benchmark_cases":benchmark["cases"].as_u64().unwrap_or(0),"automatic_initiatives":false}))
+        }
+        "v18_price_status"=>s.store.v18_price_status(),
+        "v18_price_configure"=>{ensure!(a["confirmed"]==true,"explicit owner price ceilings required");s.store.v18_price_configure(&a["prices"],a["expected_revision"].as_i64().context("revision required")?)},
+        "v18_cost_attempts"=>s.store.v18_cost_attempts(a["offset"].as_i64().unwrap_or(0)),
+        "v18_cost_owner_reconcile"=>{ensure!(a["confirmed"]==true,"explicit external per-request billing review required");s.store.v18_cost_owner_reconcile(a["id"].as_str().context("attempt required")?,a["actual_micros"].as_i64().context("amount required")?,a["expected_charged"].as_i64().context("expected amount required")?,a["receipt"].as_str().context("receipt reference required")?)},
+        "v18_cost_status"=>s.store.v18_cost_status(),
+        "v18_cost_configure"=>{ensure!(a["confirmed"]==true,"explicit owner monetary budget required");s.store.v18_cost_configure(a["total_micros"].as_i64().context("total required")?,a["audio_micros"].as_i64().context("audio reserve required")?,a["expected_revision"].as_i64().context("revision required")?)},
+        "v18_contact_card"=>s.store.v18_contact_card(&jid(&a)?),
+        "v18_contact_save"=>{ensure!(a["confirmed"]==true,"explicit owner contact settings required");s.store.v18_contact_save(&jid(&a)?,a["priority"].as_i64().context("priority required")?,a["instructions"].as_str().context("instructions required")?,a["expected_revision"].as_i64().context("revision required")?)},
+        "v18_permissions"=>{let j=jid(&a)?;let p=s.store.policy(&j)?;let mut v=crate::permission_engine::summary(&p);v["revision"]=json!(crate::assistant::hash(&p));Ok(v)},
+        "v18_replay_cases"=>crate::adaptive_feedback::replay_cases(&s.store,&jid(&a)?,a["limit"].as_i64().unwrap_or(8)),
+        "v18_replay_evaluate"=>{ensure!(a["confirmed"]==true,"explicit historical simulation required");crate::adaptive_feedback::replay_evaluate(&s,&jid(&a)?,a["mid"].as_str().context("message required")?,a["revision"].as_str().context("source revision required")?,a["expected_revision"].as_str().context("policy revision required")?,&a["delegations"]).await},
+        "v18_permissions_preview"=>{let j=jid(&a)?;let rev=a["expected_revision"].as_str().context("policy revision required")?;crate::permission_engine::preview(&s.store,&j,&a["delegations"],rev,chrono::Utc::now().timestamp_millis())},
+        "v18_calendar_preview"=>crate::calendar::preview_slot(&s,&a).await,
+        "v18_calendar_simulate"=>{ensure!(a["confirmed"]==true,"explicit calendar simulation required");crate::calendar::simulate_slots(&s,&a).await},
+        "v18_projects"=>crate::coordination::list(&s.store),
+        "v18_project_detail"=>crate::coordination::detail(&s.store,a["project_id"].as_str().context("project required")?),
+        "v18_project_save"=>crate::coordination::save(&s.store,&a),
+        "v18_project_work_link"=>crate::coordination::link_work(&s.store,&a),
+        "v18_permissions_save"=>{ensure!(a["confirmed"]==true,"explicit owner confirmation required");let j=jid(&a)?;let rev=a["expected_revision"].as_str().context("policy revision required")?;let p=s.store.change_policy_checked(&j,&json!({"delegations":a["delegations"],"confirmed_by_user":true}),Some(rev))?;let mut v=crate::permission_engine::summary(&p);v["revision"]=json!(crate::assistant::hash(&p));Ok(v)},
         "conversation_policy"=>rpc(&s,"conversation_settings",json!({"chat_jid":jid(&a)?})).await,
         "settings"=>{let j=jid(&a)?;let mut changes=a["changes"].clone();if let Some(media)=a["media"].as_bool(){changes["media_enabled"]=json!(media);}if let Some(reactions)=a.get("approved_reactions"){changes["approved_reactions"]=reactions.clone();}
             let mut args=json!({"chat_jid":j,"changes":changes});if let Some(rev)=a["expected_revision"].as_str(){args["expected_revision"]=json!(rev);}
@@ -480,7 +529,7 @@ async fn dispatch(s:Arc<App>,a:Value)->Result<Value>{
         "voice_google_status"=>rpc(&s,"google_calendar_status",json!({})).await,
         "voice_google_connect"=>rpc(&s,"google_calendar_connect",json!({})).await,
         "voice_google_disconnect"=>rpc(&s,"google_calendar_disconnect",json!({})).await,
-        "push_key"|"push_register"|"push_remove"|"push_test"=>super::push::invoke(&s,action,&a).await,
+        "push_status"|"push_device_status"|"push_key"|"push_register"|"push_remove"|"push_test"=>super::push::invoke(&s,action,&a).await,
         "bark_status"|"bark_save"|"bark_test"=>super::bark::invoke(&s,action,&a).await,
         "icloud_contacts_status"|"icloud_contacts_save"|"icloud_contacts_sync"=>super::contacts_icloud::invoke(s,action,&a).await,
         _=>bail!("unknown dashboard action")
@@ -601,6 +650,47 @@ async fn endpoint(State(s):State<Arc<App>>,h:HeaderMap,Json(a):Json<Value>)->Res
         r.headers_mut().insert(header::SET_COOKIE,header::HeaderValue::from_static("__Host-copilot_session=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Strict"));return r;
     }
     if !legacy&&!session{return response(StatusCode::UNAUTHORIZED,json!({"error":"Accesso richiesto"}))}
+    // Credential values are write-only. Require the established owner account
+    // and current session, not a legacy bearer or generic MCP credentials.
+    if action.starts_with("v18_connections_"){
+        if !session||account.is_none(){return response(StatusCode::FORBIDDEN,json!({"error":"Serve una sessione personale autenticata"}))}
+        if action=="v18_connections_status"{return response(StatusCode::OK,crate::credentials::status())}
+        if action!="v18_connections_save"{return response(StatusCode::BAD_REQUEST,json!({"error":"Operazione non valida"}))}
+        let Some(acc)=account else{unreachable!()};
+        let Some(name)=a["name"].as_str()else{return response(StatusCode::BAD_REQUEST,json!({"error":"Connessione non valida"}))};
+        let Some(rev)=a["expected_revision"].as_i64()else{return response(StatusCode::BAD_REQUEST,json!({"error":"Ricarica la configurazione"}))};
+        let disable=a["disable"]==true;let value=a["credential"].as_str();
+        if a["confirmed"]!=true||(!disable&&value.is_none())||a["password"].as_str().is_none_or(|p|p.len()>256){return response(StatusCode::BAD_REQUEST,json!({"error":"Conferma richiesta"}))}
+        let Ok(mut lane)=AUTH_OWNER_LANE.try_lock()else{return response(StatusCode::TOO_MANY_REQUESTS,json!({"error":"Riprova tra qualche secondo"}))};
+        lane.retain(|t|t.elapsed()<std::time::Duration::from_secs(60));
+        if lane.len()>=6||!s.store.reserve_auth_attempt("owner",chrono::Utc::now().timestamp_millis()).unwrap_or(false){return response(StatusCode::TOO_MANY_REQUESTS,json!({"error":"Troppi tentativi"}))}
+        lane.push(std::time::Instant::now());
+        let password=a["password"].as_str().unwrap_or("").to_owned();
+        if !tokio::task::spawn_blocking(move||verify_password(&acc,&password)).await.unwrap_or(false){return response(StatusCode::UNAUTHORIZED,json!({"error":"Password non valida"}))}
+        let encoded=if !disable&&crate::credentials::paired(name){match crate::credentials::encode_named(name,a["account"].as_str().unwrap_or(""),value.unwrap_or("")){Ok(v)=>Some(v),Err(_)=>return response(StatusCode::BAD_REQUEST,json!({"error":"Account o password specifica non valida"}))}}else{None};
+        let verification=if disable{json!({"verified":false,"disabled":true})}else{
+            let result=match name{
+                "ICLOUD_CALENDAR"=>crate::calendar::verify_credentials(&s.calendar,a["account"].as_str().unwrap_or("").trim(),value.unwrap_or("")).await,
+                "GOOGLE_OAUTH"=>crate::calendar::verify_google_config(),
+                "ICLOUD_CONTACTS"=>crate::contacts_icloud::verify_credentials(a["account"].as_str().unwrap_or("").trim(),value.unwrap_or("")).await,
+                _=>crate::credentials::verify(name,value.unwrap_or("")).await
+            };
+            match result{Ok(v)=>v,Err(_)=>return response(StatusCode::UNPROCESSABLE_ENTITY,json!({"error":"Credenziale non valida o servizio non raggiungibile. Configurazione precedente conservata."}))}
+        };
+        if !s.store.dashboard_valid(origin,&k,old).unwrap_or(false){return response(StatusCode::UNAUTHORIZED,json!({"error":"Sessione scaduta"}))}
+        let secret=if disable{None}else{encoded.as_deref().or(value)};
+        let saved=if name=="GOOGLE_OAUTH"{crate::calendar::save_google_config(&s,secret,rev).await}else if name=="ICLOUD_CALENDAR"{crate::calendar::save_apple_config(&s,secret,rev).await}else{crate::credentials::save(&s.store,name,secret,rev)};
+        return match saved{
+            Ok(mut v)=>{let _=s.store.clear_auth_attempts("owner");lane.clear();v["verification"]=verification;crate::events::publish("integrations");response(StatusCode::OK,v)},
+            Err(_)=>response(StatusCode::CONFLICT,json!({"error":"Salvataggio non riuscito. Ricarica le connessioni e verifica che la cifratura sia disponibile."}))
+        }
+    }
+    // Calendar selection is owner-session only; generic MCP/legacy tokens cannot change it.
+    if action=="v18_calendar_selection_list"||action=="v18_calendar_selection_save"{
+        if !session||account.is_none(){return response(StatusCode::FORBIDDEN,json!({"error":"Serve una sessione personale autenticata"}))}
+        let result=if action=="v18_calendar_selection_list"{crate::calendar::dashboard_selection_list(&s.calendar).await}else{crate::calendar::dashboard_selection_save(&s.calendar,&a,||s.store.dashboard_valid(origin,&k,old).unwrap_or(false)).await};
+        return match result{Ok(v)=>{if action=="v18_calendar_selection_save"{crate::events::publish("integrations");}response(StatusCode::OK,v)},Err(_)=>response(StatusCode::CONFLICT,json!({"error":"Selezione non disponibile. Configura iCloud nelle Connessioni, ricarica i calendari e riprova."}))}
+    }
     // Managed-key administration is never available to a legacy operator bearer.
     if action.starts_with("integrator_")&&(!session||account.is_none()){return response(StatusCode::FORBIDDEN,json!({"error":"Serve una sessione personale autenticata"}))}
     match dispatch(s,a).await{Ok(v)=>response(StatusCode::OK,v),Err(e)=>{let (status,code,message,recovery)=super::intent::public_error(&e.to_string());response(status,json!({"error":message,"code":code,"recovery":recovery,"execution_status":"check_operation_if_write"}))}}
@@ -730,7 +820,7 @@ pub fn routes(s:Arc<App>)->Router{Router::new().route("/operator",post(endpoint)
             // The bot is deliberately never spawned. Only the HTTP auth
             // routes are served; no WhatsApp, calendar, provider or push work.
             let store=Arc::new(Store::open(&root.join("test.db")).unwrap());
-            let app=Arc::new(App{root:root.clone(),guardian:Arc::new(crate::guardian::Guardian::new(false)),calendar:crate::calendar::Calendar::new(root.clone()).unwrap(),token:URL_SAFE_NO_PAD.encode(rand::random::<[u8;32]>()),mcp_token:URL_SAFE_NO_PAD.encode(rand::random::<[u8;32]>()),client,connected:Arc::new(std::sync::atomic::AtomicBool::new(false)),qr:Arc::new(std::sync::Mutex::new(None)),store,offers:Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),call:tokio::sync::Mutex::new(None),writes:false,ingest_errors:Arc::new(std::sync::atomic::AtomicU64::new(0)),client_running:std::sync::atomic::AtomicBool::new(false)});
+            let app=Arc::new(App{root:root.clone(),guardian:Arc::new(crate::guardian::Guardian::new(false)),calendar:crate::calendar::Calendar::new(root.clone(),store.clone()).unwrap(),token:URL_SAFE_NO_PAD.encode(rand::random::<[u8;32]>()),mcp_token:URL_SAFE_NO_PAD.encode(rand::random::<[u8;32]>()),client,connected:Arc::new(std::sync::atomic::AtomicBool::new(false)),qr:Arc::new(std::sync::Mutex::new(None)),store,offers:Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),call:tokio::sync::Mutex::new(None),writes:false,ingest_errors:Arc::new(std::sync::atomic::AtomicU64::new(0)),client_running:std::sync::atomic::AtomicBool::new(false)});
             let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url=format!("http://{}/operator",listener.local_addr().unwrap());
             let routes=routes(app.clone());

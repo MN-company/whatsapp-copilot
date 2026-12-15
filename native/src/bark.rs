@@ -7,14 +7,8 @@ use std::{sync::Arc,time::{Duration,Instant},collections::HashMap};
 use reqwest::Client;
 use diesel::{RunQueryDsl,sql_query,QueryableByName,Connection};
 use diesel::sql_types::{Text,BigInt};
-// The link belongs to this installation, not a shared production console.
-fn dashboard_link(origin:&str,route:&str)->Option<String>{
-    let mut u=reqwest::Url::parse(origin.trim()).ok()?;
-    if u.scheme()!="https"||u.host_str().is_none()||!u.username().is_empty()||u.password().is_some()||u.path()!="/"||u.query().is_some()||u.fragment().is_some(){return None}
-    u.set_fragment(Some(route));Some(u.to_string())
-}
-fn configured_origin()->String{std::env::var("DASHBOARD_ORIGIN").unwrap_or_default()}
-fn key()->Option<String>{std::env::var("WACOPILOT_BARK_DEVICE_KEY").ok().filter(|k|valid_key(k))}
+const ROOT:&str="https://whatsapp-copilot-console.vercel.app/";
+fn key()->Option<String>{crate::credentials::var("WACOPILOT_BARK_DEVICE_KEY").ok().filter(|k|valid_key(k))}
 fn valid_key(k:&str)->bool{(8..=256).contains(&k.len())&&k.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_')}
 fn clip(s:&str,n:usize)->String{
     let s=s.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -23,13 +17,10 @@ fn clip(s:&str,n:usize)->String{
 }
 struct Notice{kind:&'static str,title:&'static str,subtitle:String,body:String,route:&'static str,urgent:bool}
 impl Notice{
-    fn payload(&self,key:&str)->Value{self.payload_with_origin(key,&configured_origin())}
-    fn payload_with_origin(&self,key:&str,origin:&str)->Value{
+    fn payload(&self,key:&str)->Value{
         // Never put external/user-controlled content in title, group or URL.
         // Alarm Bridge matches its own ALARM_BRIDGE title, not this namespace.
-        let mut data=json!({"device_key":key,"title":format!("WACOPILOT · {}",self.title),"subtitle":clip(&self.subtitle,80),"body":clip(&self.body,430),"group":format!("WaCopilot · {}",self.kind),"level":if self.urgent{"timeSensitive"}else{"active"},"sound":"minuet","isArchive":0});
-        if let Some(link)=origin.split(',').find_map(|o|dashboard_link(o,self.route)){data["url"]=json!(link);}
-        data
+        json!({"device_key":key,"title":format!("WACOPILOT · {}",self.title),"subtitle":clip(&self.subtitle,80),"body":clip(&self.body,430),"group":format!("WaCopilot · {}",self.kind),"level":if self.urgent{"timeSensitive"}else{"active"},"sound":"minuet","url":format!("{ROOT}#{}",self.route),"isArchive":0})
     }
 }
 fn reason_label(r:&str)->&'static str{match r{
@@ -96,7 +87,7 @@ impl Store{
         let seq=self.bark_cursor()?;self.bark_checkpoint(seq)?;Ok(seq)
     }
     fn bark_checkpoint(&self,seq:i64)->Result<()>{self.dash_save("bark_delivery_cursor",&json!(seq))?;Ok(())}
-    fn bark_events(&self,after:i64)->Result<Vec<Event>>{let mut c=self.read()?;Ok(sql_query("SELECT seq,kind,record_id,state FROM activity WHERE seq>? AND (created_ms>? OR (kind='memory' AND state='observation_pending_review')) AND (kind IN ('bark_auto','bark_call','bark_proposal') OR kind='notification' AND state IN ('reminder_ready','daily_digest_ready') OR kind='memory' AND state='observation_pending_review' OR kind='work' AND state='proposal_pending_review') ORDER BY seq LIMIT 20").bind::<BigInt,_>(after).bind::<BigInt,_>(chrono::Utc::now().timestamp_millis()-600_000).load::<Event>(&mut *c)?)}
+    fn bark_events(&self,after:i64)->Result<Vec<Event>>{let mut c=self.read()?;Ok(sql_query("SELECT seq,kind,record_id,state FROM activity WHERE seq>? AND (created_ms>? OR (kind='memory' AND state='observation_pending_review')) AND (kind IN ('bark_auto','bark_call','bark_proposal','bark_guardian') OR kind='notification' AND state IN ('reminder_ready','daily_digest_ready') OR kind='memory' AND state='observation_pending_review' OR kind='work' AND state='proposal_pending_review') ORDER BY seq LIMIT 20").bind::<BigInt,_>(after).bind::<BigInt,_>(chrono::Utc::now().timestamp_millis()-600_000).load::<Event>(&mut *c)?)}
     fn bark_journal(&self)->Result<Value>{
         let mut c=self.read()?;let rows=sql_query("SELECT state,COUNT(*) AS n FROM bark_delivery GROUP BY state ORDER BY state").load::<DeliveryCount>(&mut *c)?;
         Ok(json!({"durable_outcomes":rows.into_iter().map(|r|(r.state,json!(r.n))).collect::<serde_json::Map<String,Value>>(),"unknown_retry":false}))
@@ -127,6 +118,16 @@ impl Store{
     }
     fn bark_notice(&self,e:&Event,preview:bool)->Result<Option<Notice>>{
         let n=match e.kind.as_str(){
+            "bark_guardian"=>{
+                let component=match e.record_id.as_str(){
+                    "runtime"=>"Runtime Bea","group_directory"=>"Directory gruppi","backup_local"=>"Backup locale","backup_external"=>"Backup esterno","icloud_contacts"=>"Rubrica iCloud","calendar_availability"=>"Calendario iCloud","memory_backfill"=>"Memoria storica","memory_consolidation"=>"Consolidamento memorie","semantic_index"=>"Indice semantico","style_training"=>"Profilo di scrittura","adaptive_feedback"=>"Apprendimento","learning_queue"=>"Coda apprendimento","functional:autopilot_job_errors"=>"Errori Autopilot","functional:autopilot_jobs_dropped"=>"Job Autopilot persi","functional:autopilot_queue_expired"=>"Scadenze coda Autopilot",_=>return Ok(None)
+                };
+                match e.state.as_str(){
+                    "attention"=>Notice{kind:"Guardian",title:"Anomalia rilevata",subtitle:component.into(),body:"Guardian sta verificando o tentando il recupero. Apri Bea per lo stato effettivo.".into(),route:"today",urgent:true},
+                    "healthy"=>Notice{kind:"Guardian",title:"Ripristino verificato",subtitle:component.into(),body:"Il controllo successivo ha confermato il ripristino del componente.".into(),route:"today",urgent:false},
+                    _=>return Ok(None)
+                }
+            }
             "bark_auto"=>{
                 let v:Value=serde_json::from_str(&e.record_id)?;let chat=v["chat"].as_str().context("chat")?;let id=v["id"].as_str().context("message")?;
                 let row={let mut c=self.read()?;sql_query("SELECT e.state,e.reason,e.reply,COALESCE(mm.media_type,'') AS media,COALESCE(m.text,'') AS incoming FROM auto_reply_events e LEFT JOIN messages m ON m.chat=e.chat AND m.id=e.message_id LEFT JOIN message_meta mm ON mm.chat=e.chat AND mm.id=e.message_id WHERE e.chat=? AND e.message_id=?").bind::<Text,_>(chat).bind::<Text,_>(id).load::<AutoRow>(&mut *c)?.pop()};
@@ -227,7 +228,7 @@ pub async fn run(s:Arc<App>){
 #[cfg(test)]mod tests{use super::*;
  #[test]fn separated_namespace_and_preview_control(){
     let n=auto_notice("ALARM_BRIDGE","accepted","","image","private incoming","private reply",false);
-    let v=n.payload_with_origin("fixture_key","https://owner.example.test");assert_eq!(v["title"],"WACOPILOT · Risposta accettata");assert!(!v["title"].as_str().unwrap().contains("ALARM_BRIDGE"));assert!(!v["body"].as_str().unwrap().contains("private"));assert_eq!(v["url"],"https://owner.example.test/#today");assert_eq!(v["level"],"active");assert!(v.get("autoCopy").is_none());assert!(v.get("call").is_none());
+    let v=n.payload("fixture_key");assert_eq!(v["title"],"WACOPILOT · Risposta accettata");assert!(!v["title"].as_str().unwrap().contains("ALARM_BRIDGE"));assert!(!v["body"].as_str().unwrap().contains("private"));assert_eq!(v["url"],format!("{ROOT}#today"));assert_eq!(v["level"],"active");assert!(v.get("autoCopy").is_none());assert!(v.get("call").is_none());
     let p=auto_notice("Test","draft_ready","","audio","private incoming","private reply",true).payload("fixture_key");assert!(p["body"].as_str().unwrap().contains("private reply"));assert!(p["body"].as_str().unwrap().contains("non ancora inviata"));assert!(!accepted(200,&json!({"code":400})));assert!(accepted(200,&json!({"code":200})));
  }
  #[test]fn exact_source_event_does_not_mix_chats(){
@@ -282,5 +283,3 @@ pub async fn run(s:Arc<App>){
   let events=st.bark_events(0).unwrap();assert_eq!(events.len(),1);assert_eq!(events[0].kind,"memory");
  }
 }
-
-#[cfg(test)]mod portable_link_tests{use super::*;#[test]fn no_shared_or_unsafe_dashboard(){assert_eq!(dashboard_link("https://bea.example.test","memory").as_deref(),Some("https://bea.example.test/#memory"));for s in ["","http://bea.example.test","https://name:secret@bea.example.test","https://bea.example.test/api","https://bea.example.test/?a=1","https://bea.example.test/#old","javascript:alert(1)"]{assert!(dashboard_link(s,"memory").is_none());}let n=auto_notice("Fixture","accepted","","","","",false);assert!(n.payload_with_origin("fixture_key","").get("url").is_none());}}

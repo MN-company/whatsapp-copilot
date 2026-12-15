@@ -143,26 +143,51 @@ pub fn decorate(root:&Path,v:&mut Value){
     if let Some(p)=proof(root){
         v["off_volume"]=json!(p["verified"]==true);
         v["external_restore_tested"]=p["application_restore_tested"].clone();
-        v["external_snapshot"]=p["snapshot"].clone();v["external_verified_at"]=p["verified_at"].clone();
+        v["external_snapshot"]=p["snapshot"].clone();v["external_verified_at"]=p["verified_at"].clone();v["external_created_at"]=p["created_at"].clone();
         v["external_matches_local"]=json!(p["snapshot"]==v["snapshot"]);
         v["external_restored_messages"]=p["restored_messages"].clone();
         v["external_key_generation"]=p["key_generation"].clone();
         v["external_active_key_verified"]=json!(p["key_generation"]==key_generation());
     }
 }
+static EXTERNAL_SYNC_LOCK:tokio::sync::Mutex<()>=tokio::sync::Mutex::const_new(());
 pub async fn sync(root:&Path)->Result<()>{
+    let _guard=EXTERNAL_SYNC_LOCK.lock().await;
     if !S3::configured(){return Ok(())}
     let local=backup::status(root)?;
     ensure!(local["verified_copy_present"]==true&&local["application_restore_tested"]==true,"local restore proof required");
     let prior=proof(root);
     if prior.as_ref().is_some_and(|p|p["verified"]==true&&p["snapshot"]==local["snapshot"]&&p["key_generation"]==key_generation()){return Ok(())}
     let s3=S3::new()?;let k=key()?;
-    let slot=if prior.as_ref().and_then(|p|p["slot"].as_u64())==Some(0){1}else{0};
-    let packed=manifest(root,&local)?;let sealed=encrypt(packed,&k)?;let digest=hash(&sealed);
-    let r=s3.request("PUT",slot,sealed).await?;ensure!(r.status().is_success(),"S3 upload failed");
-    let downloaded=s3.get(slot).await?.context("uploaded backup missing")?;
-    ensure!(hash(&downloaded)==digest,"uploaded object hash mismatch");
-    let unpacked=decrypt(downloaded,&k)?;
+    // If the local proof is absent, inspect both remote slots before choosing
+    // a destination. Never overwrite an unreadable or sole authenticated backup.
+    let slot=if let Some(slot)=prior.as_ref().filter(|p|p["verified"]==true).and_then(|p|p["slot"].as_u64()).filter(|n|*n<2){1-slot as usize}else{
+        let legacy=if key_generation()=="v2"{read_key("V12_BACKUP_KEY").ok()}else{None};
+        let mut stamps=[None,None];
+        for i in 0..2{
+            if let Some(data)=s3.get(i).await?{
+                let plain=restore_decrypt(data,&k,legacy.as_ref())?;
+                let (meta,_)=unpack(&plain)?;
+                stamps[i]=Some(chrono::DateTime::parse_from_rfc3339(meta["created_at"].as_str().context("missing remote backup timestamp")?)?);
+            }
+        }
+        match (&stamps[0],&stamps[1]){(None,_)=>0,(_,None)=>1,(Some(a),Some(b))=>if a<=b{0}else{1}}
+    };
+    let packed=manifest(root,&local)?;
+    // Read the alternate slot before writing. If a previous PUT succeeded but
+    // acknowledgement/verification failed, authenticate and adopt that exact snapshot.
+    let remote=s3.get(slot).await?;
+    let matching=remote.as_ref().and_then(|v|decrypt(v.clone(),&k).ok()).is_some_and(|plain|plain==packed);
+    let (unpacked,digest)=if matching{
+        let downloaded=remote.context("remote backup missing")?;
+        let digest=hash(&downloaded);(decrypt(downloaded,&k)?,digest)
+    }else{
+        let sealed=encrypt(packed,&k)?;let digest=hash(&sealed);
+        let r=s3.request("PUT",slot,sealed).await?;ensure!(r.status().is_success(),"S3 upload failed");
+        let downloaded=s3.get(slot).await?.context("uploaded backup missing")?;
+        ensure!(hash(&downloaded)==digest,"uploaded object hash mismatch");
+        (decrypt(downloaded,&k)?,digest)
+    };
     let dest=std::env::temp_dir().join(format!("v12-external-drill-{:032x}",rand::random::<u128>()));
     let result=restore_archive(&unpacked,&dest);
     let _=fs::remove_dir_all(&dest);

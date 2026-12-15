@@ -47,16 +47,18 @@ async function loadMemory(){
      const card=node("button",null,"memory-contact-card");card.type="button";
      const avatar=node("span",g.key===""?"O":(g.name||"C").slice(0,2).toUpperCase(),"memory-avatar");avatar.setAttribute("aria-hidden","true");
      const body=node("span",null,"memory-card-copy");body.append(node("strong",g.name),node("small",g.key===""?"Memorie su di te":g.key.endsWith("@g.us")?"Gruppo":g.key),node("span",g.pending+" da confermare · "+g.confirmed+" confermate","memory-counts"),node("small","Aggiornata "+fmt(g.updated_ms/1000)));
-     card.append(avatar,body);card.onclick=()=>manage(card,async()=>{memoryGroup=g;memoryGroupPage=memoryPage;memoryPage=0;await loadMemory()});root.append(card);
+     card.append(avatar,body);card.onclick=()=>manage(card,async()=>{const previous=memoryPage;memoryGroup=g;memoryGroupPage=previous;memoryPage=0;try{await loadMemory()}catch(e){memoryGroup=null;memoryPage=previous;throw e}});root.append(card);
    }
    if(!root.children.length)root.append(node("p","Nessun contatto in questa vista.","muted"));return;
  }
  for(const r of d.records||[]){
    const info=r.data||{},el=node("div",null,"voice-record"),direct=/^(?:[0-9]+@(lid|s\.whatsapp\.net)|[0-9]+(?:-[0-9]+)*@g\.us)$/.test(r.chat_jid||"");
+   const groupChat=(r.chat_jid||"").endsWith("@g.us"),canUse=direct&&(!groupChat||r.group_memory_use_permitted===true);
    const contact=r.contact_name||state?.contacts?.find(c=>c.jid===r.chat_jid)?.name||(direct?"Contatto "+r.chat_jid:"Memoria personale");
    const title=node("textarea");title.value=info.text||"";title.maxLength=8000;title.rows=3;title.setAttribute("aria-label","Testo della memoria");
    const subject=info.subject==="owner"?"Owner":info.subject==="shared"?"Owner e "+contact:info.subject==="contact"||info.subject==="group"?contact:contact;
-   el.append(node("strong",subject),node("small",r.chat_jid?"Chat: "+contact:"Memoria personale"),node("p",info.status==="retracted"?"Ritirata":info.confirmed_by_user?(info.shareable?"Confermata · uso autorizzato per la chat":"Confermata · privata"):"Da confermare"),title);
+   el.append(node("strong",subject),node("small",r.chat_jid?"Chat: "+contact:"Memoria personale"),node("p",info.status==="retracted"?"Ritirata":info.confirmed_by_user?(info.owner_global?"Confermata · tutte le chat autorizzate":info.shareable?"Confermata · solo chat di origine":"Confermata · privata"):"Da confermare"),title);
+   if(groupChat&&!canUse)el.append(node("p","Uso automatico disabilitato: puoi confermare privatamente o abilitare la memoria nelle impostazioni del gruppo.","muted"));
    if(r.possible_duplicate===true)el.append(node("p","Possibile duplicato nella stessa chat. Nessuna unione automatica.","muted"));
    if(info.why_useful)el.append(node("p",info.why_useful,"muted"));
    const sources=Array.isArray(info.sources)?info.sources:[];
@@ -66,7 +68,7 @@ async function loadMemory(){
    const review=async(decision,confirmed=false)=>{await call("memory_review_save",{kind:r.kind,record_id:r.record_id,decision,confirmed,text:title.value,expected_updated_ms:r.updated_ms,expected_data:info});await loadMemory()};
    if(info.status==="active"&&!info.confirmed_by_user){
      buttons.append(action("Conferma privata",()=>review("confirm")));
-     if(direct)buttons.append(action("Conferma e usa in chat",async()=>{
+     if(canUse)buttons.append(action("Conferma e usa in chat",async()=>{
        if(title.value!==info.text)throw Error("Salva prima la correzione.");
        if(window.confirm("Confermi la memoria e autorizzi Bea a usarla soltanto in questa chat?"))await review("confirm_use",true);
      }));
@@ -74,12 +76,15 @@ async function loadMemory(){
    if(info.status==="active"){
      buttons.append(action("Salva correzione",()=>review("save")),action("Ritira",()=>review("retract")));
    }
-   if(info.confirmed_by_user&&info.status==="active"&&direct){
-     buttons.append(action(info.shareable?"Revoca uso nella chat":"Autorizza uso nella chat",async()=>{
+   if(info.confirmed_by_user&&info.status==="active"){
+     const setScope=async(scope,question)=>{
        if(title.value!==info.text)throw Error("Salva prima la correzione.");
-       if(!window.confirm(info.shareable?"Revocare l’uso di questa memoria?":"Autorizzi Bea a usare questa informazione soltanto nella chat indicata?"))return;
-       await call("memory_grant",{kind:r.kind,record_id:r.record_id,expected_data:info,confirmed:true,permit:!info.shareable});await loadMemory();
-     }));
+       if(!window.confirm(question))return;
+       await call("memory_scope",{kind:r.kind,record_id:r.record_id,expected_data:info,confirmed:true,scope});await loadMemory();
+     };
+     if(info.shareable)buttons.append(action("Mantieni privata",()=>setScope("private","Revocare l’uso automatico di questa memoria in tutte le chat?")));
+     if(canUse&&(!info.shareable||info.owner_global))buttons.append(action("Solo questa chat",()=>setScope("chat","Consentire l’uso soltanto nella chat di origine?")));
+     if(!groupChat&&r.kind==="memory"&&info.subject==="owner"&&!info.owner_global)buttons.append(action("Tutte le chat",()=>setScope("global","Autorizzi Bea a usare questo fatto personale anche con altri contatti e nei gruppi abilitati? Non scegliere questa opzione per informazioni riservate o relative a terzi.")));
    }
    el.append(buttons);root.append(el);
  }

@@ -17,6 +17,11 @@ pub fn contract()->Value{json!({
 pub fn public_error(e:&str)->(StatusCode,&'static str,&'static str,&'static str){
     match e{
         "model_selection_invalid"|"model_fallback_same"=>(StatusCode::UNPROCESSABLE_ENTITY,"model_selection_invalid","Selezione dei modelli non valida.","Scegli un modello compatibile e un fallback differente."),
+        "group memory permission required"=>(StatusCode::FORBIDDEN,"group_memory_permission","La memoria può essere confermata privatamente; il gruppo non è autorizzato all’uso automatico.","Abilita esplicitamente l’apprendimento della memoria nelle impostazioni del gruppo."),
+        "group memory exact scope required"=>(StatusCode::FORBIDDEN,"group_memory_scope","La memoria del gruppo può essere usata soltanto nel gruppo di origine.","Conferma la memoria senza estenderne la condivisione."),
+        "source must exist in exact chat"|"unknown source message"=>(StatusCode::CONFLICT,"memory_source_missing","La fonte originale della memoria non è più disponibile.","Ricarica la cronologia della conversazione prima di autorizzarne l’uso."),
+        "provider_route_unqualified"=>(StatusCode::UNPROCESSABLE_ENTITY,"provider_route_unqualified","Nessun modello qualificato compatibile con il budget corrente.","Esegui i test dei modelli, verifica la chiave e i massimali."),
+        "free_model_revision_conflict"|"price_revision_conflict"=>(StatusCode::CONFLICT,"settings_revision_conflict","Le impostazioni sono cambiate.","Ricarica la configurazione prima di salvare."),
         "memory_revision_conflict"=>(StatusCode::CONFLICT,"memory_conflict","La memoria è cambiata.","Ricarica la memoria prima di modificare le autorizzazioni."),
         "policy_revision_conflict"=>(StatusCode::CONFLICT,"policy_conflict","Le impostazioni sono cambiate.","Ricarica la scheda prima di salvare."),
         "explicit owner confirmation required"|"explicit confirmation required"|"explicit execution confirmation required"=>(StatusCode::FORBIDDEN,"approval_required","Serve una conferma specifica del proprietario.","Verifica i dati e autorizza soltanto questa azione."),

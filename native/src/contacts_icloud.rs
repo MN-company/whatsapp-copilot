@@ -10,7 +10,7 @@ const CARD:&str="urn:ietf:params:xml:ns:carddav";
 const MAX:usize=8*1024*1024;
 static RUNNING:AtomicBool=AtomicBool::new(false);
 struct Guard;impl Drop for Guard{fn drop(&mut self){RUNNING.store(false,Ordering::Release)}}
-fn configured()->bool{["ICLOUD_CONTACTS_USER","ICLOUD_CONTACTS_APP_PASSWORD"].iter().all(|k|std::env::var(k).is_ok_and(|v|!v.trim().is_empty()))}
+fn configured()->bool{crate::credentials::pair("ICLOUD_CONTACTS").is_ok_and(|(u,p)|!u.trim().is_empty()&&!p.trim().is_empty())}
 fn safe(base:&Url,href:&str)->Result<Url>{
     ensure!(href.len()<=2048,"location limit");let u=base.join(href)?;let h=u.host_str().context("missing host")?;
     let apple=h=="contacts.icloud.com"||h.strip_suffix("-contacts.icloud.com").and_then(|v|v.strip_prefix('p')).is_some_and(|v|!v.is_empty()&&v.bytes().all(|b|b.is_ascii_digit()));
@@ -64,7 +64,7 @@ fn card(text:&str)->Vec<Value>{
     phones.into_iter().map(|(pn,label)|json!({"jid":format!("{pn}@s.whatsapp.net"),"name":name,"aliases":aliases,"phone_label":label,"source":"icloud_contacts","nickname":null})).collect()
 }
 async fn fetch()->Result<(Vec<Value>,usize)>{
-    let user=std::env::var("ICLOUD_CONTACTS_USER")?;let pass=std::env::var("ICLOUD_CONTACTS_APP_PASSWORD")?;
+    let (user,pass)=crate::credentials::pair("ICLOUD_CONTACTS")?;
     let c=Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(12)).build()?;
     let start=Url::parse("https://contacts.icloud.com/")?;
     let (b,r)=request(&c,&user,&pass,start,"PROPFIND",0,r#"<d:propfind xmlns:d="DAV:"><d:prop><d:current-user-principal/></d:prop></d:propfind>"#).await?;
@@ -121,13 +121,47 @@ async fn sync(s:&App)->Result<Value>{
 pub async fn invoke(s:Arc<App>,n:&str,a:&Value)->Result<Value>{
     match n{
         "icloud_contacts_status"=>Ok(status(&s.store)),
-        "icloud_contacts_save"=>{let on=a["enabled"].as_bool().context("enabled required")?;ensure!(!on||configured(),"configure iCloud credentials on server");s.store.dash_save("icloud_contacts_enabled",&json!(on))?;if !on{replace_snapshot(&s.store,&[])?;s.store.dash_save("icloud_contacts_snapshot",&Value::Null)?;}Ok(status(&s.store))}
+        "icloud_contacts_save"=>{let on=a["enabled"].as_bool().context("enabled required")?;ensure!(!on||configured(),"configure iCloud credentials in Connections");s.store.dash_save("icloud_contacts_enabled",&json!(on))?;if !on{replace_snapshot(&s.store,&[])?;s.store.dash_save("icloud_contacts_snapshot",&Value::Null)?;}Ok(status(&s.store))}
         "icloud_contacts_sync"=>{ensure!(configured()&&s.store.dash_setting("icloud_contacts_enabled")?==true,"contacts disabled");let s2=s.clone();tokio::spawn(async move{let _=sync(&s2).await;});Ok(json!({"requested":true,"status":status(&s.store)}))}
         _=>bail!("unknown contact operation")
     }
 }
-pub async fn run(s:Arc<App>){loop{tokio::time::sleep(Duration::from_secs(60)).await;if configured()&&s.store.dash_setting("icloud_contacts_enabled").is_ok_and(|v|v==true){let at=s.store.dash_setting("icloud_contacts_result").ok().and_then(|v|v["at"].as_i64()).unwrap_or(0);if chrono::Utc::now().timestamp()-at>=7*24*60*60{let _=sync(&s).await;}}}}
+// Refresh daily; on failed reads preserve the previous snapshot and retry hourly.
+fn sync_due(result:&Value,now:i64)->bool{
+    let Some(at)=result["at"].as_i64() else{return true};
+    let interval=if result["ok"]==true{24*60*60}else{60*60};
+    now<at||now.saturating_sub(at)>=interval
+}
+pub async fn run(s:Arc<App>){
+ use crate::guardian::Outcome;
+ loop{
+  if !s.client_running.load(Ordering::Acquire){return}
+  s.guardian.begin("icloud_contacts");
+  let now=chrono::Utc::now().timestamp();
+  let outcome=if !configured()||!s.store.dash_setting("icloud_contacts_enabled").is_ok_and(|v|v==true){Outcome::Skipped}
+   else{
+    let v=status(&s.store);
+    let fresh=v["last_sync"].as_i64().is_some_and(|t|(0..86400).contains(&now.saturating_sub(t)))&&v["last_result"]["ok"]==true&&!sync_due(&v["last_result"],now);
+    if fresh{Outcome::Healthy}else if v["syncing"]==true{Outcome::Skipped}else{
+     match sync(&s).await{Ok(v) if v["last_result"]["ok"]==true&&v["last_sync"].as_i64().is_some_and(|t|t>=now)=>Outcome::Healthy,_=>Outcome::Failed}
+    }
+   };
+  // Check consent and freshness each minute; repeat failures indefinitely with backoff.
+  let delay=s.guardian.finish_with_delay("icloud_contacts",outcome,Some(60));
+  tokio::time::sleep(if outcome==Outcome::Skipped{Duration::from_secs(60)}else{delay}).await;
+ }
+}
 #[cfg(test)]mod tests{use super::*;
 #[test]fn phone_normalization(){assert_eq!(normalized_phone("+39 333 123 4567").as_deref(),Some("393331234567"));assert_eq!(normalized_phone("333 123 4567").as_deref(),Some("393331234567"));assert_eq!(normalized_phone("02 12345678").as_deref(),Some("390212345678"));assert_eq!(normalized_phone("0044 20 1234 5678").as_deref(),Some("442012345678"));for bad in ["12","123abc","123+456789","tel:123;ext=4","++393331234567"]{assert!(normalized_phone(bad).is_none());}}
 #[test]fn cards_preserve_distinct_numbers_and_names(){let v=card("BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Test Person\r\nNICKNAME:T\r\nTEL;TYPE=CELL:+393331234567\r\nTEL;TYPE=WORK:+442012345678\r\nEND:VCARD");assert_eq!(v.len(),2);assert!(v.iter().all(|r|r["name"]=="Test Person"&&r["aliases"][0]=="T"));assert!(card("invalid").is_empty());}
 #[test]fn allowed_hosts_and_xml(){let b=Url::parse("https://contacts.icloud.com/").unwrap();assert!(safe(&b,"https://p48-contacts.icloud.com/a/").is_ok());for bad in ["https://contacts.icloud.com.evil.test/a","http://contacts.icloud.com/a","https://user@contacts.icloud.com/a","https://contacts.icloud.com:8443/a"]{assert!(safe(&b,bad).is_err());}assert!(parse_xml("<!DOCTYPE foo><foo/>").is_err());let x=r#"<d:multistatus xmlns:d="DAV:"><d:response><d:propstat><d:prop><d:current-user-principal><d:href>/principal/</d:href></d:current-user-principal></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#;assert_eq!(href_property(x,DAV,"current-user-principal").unwrap(),"/principal/");}}
+
+#[cfg(test)]mod sync_schedule_tests{use super::*;
+#[test]fn refresh_success_daily_and_failure_hourly(){
+ let t=1000000;let ok=json!({"ok":true,"at":t});let failed=json!({"ok":false,"at":t});
+ assert!(!sync_due(&ok,t+86399));assert!(sync_due(&ok,t+86400));
+ assert!(!sync_due(&failed,t+3599));assert!(sync_due(&failed,t+3600));
+ assert!(sync_due(&Value::Null,t));assert!(sync_due(&ok,t-1));
+}}
+
+pub async fn verify_credentials(user:&str,password:&str)->Result<Value>{let c=Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(10)).build()?;let start=Url::parse("https://contacts.icloud.com/")?;let (b,r)=request(&c,user,password,start,"PROPFIND",0,r#"<d:propfind xmlns:d="DAV:"><d:prop><d:current-user-principal/></d:prop></d:propfind>"#).await?;let principal=safe(&b,&href_property(&r,DAV,"current-user-principal")?)?;let (b,r)=request(&c,user,password,principal,"PROPFIND",0,r#"<d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav"><d:prop><c:addressbook-home-set/></d:prop></d:propfind>"#).await?;let _=safe(&b,&href_property(&r,CARD,"addressbook-home-set")?)?;Ok(json!({"verified":true,"contacts_downloaded":false,"external_actions_executed":false}))}

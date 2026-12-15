@@ -63,6 +63,17 @@ mod provider_circuit;
 mod adaptive_feedback;
 mod memory_consolidation;
 mod memory_backfill;
+mod permission_engine;
+mod coordination;
+mod proactive;
+mod cost_router;
+mod cost_ledger;
+mod command_engine;
+mod contact_profile;
+mod free_provider;
+mod model_benchmark;
+mod self_context;
+mod credentials;
 use anyhow::{Context,Result};
 use axum::{Router,Json,body::Bytes,extract::{State,Path,Query,Request},http::{StatusCode,header},middleware::{self,Next},response::{IntoResponse,Response},routing::{get,post}};
 use fs2::FileExt;
@@ -128,17 +139,23 @@ impl EventHandler for Observer {
                             let _=self.store.observe_owner_activity(&chat,&m.info.id.to_string(),m.info.timestamp.as_millis() as i64);
                         }
                         if organizer::self_enabled()&&organizer::owner_chat(&self.client,&chat){
-                            if let Some(text)=m.message.text_content().filter(|t|t.starts_with("/wa ")&&t.len()<=2000){
-                                let _=self.self_jobs.try_send(organizer::SelfJob{chat,id:m.info.id.to_string(),text:text.to_string(),timestamp_ms:m.info.timestamp.as_millis() as i64});
+                            let focus=self.store.self_focus(&chat).is_ok_and(|v|v.is_some());
+                            let media_kind=if base.audio_message.is_set(){"audio"}else if base.image_message.is_set(){"image"}else if base.document_message.is_set(){"document"}else if base.video_message.is_set()||base.sticker_message.is_set(){"unsupported"}else{""};
+                            let text=m.message.text_content().unwrap_or("");
+                            let marker=if !media_kind.is_empty()&&media_kind!="unsupported"&&focus{media::descriptor(&m.message).map(|d|d.self_marker())}else{None};
+                            let accepted=if media_kind.is_empty(){command_engine::accepts(text)||command_engine::custom_candidate(text).is_some()||(focus&&command_engine::natural(text))}else{marker.is_some()&&(media_kind=="audio"||command_engine::natural(text))};
+                            if accepted{
+                                let _=self.self_jobs.try_send(organizer::SelfJob{chat,id:m.info.id.to_string(),text:text.to_string(),media_kind:media_kind.to_owned(),media_marker:marker,timestamp_ms:m.info.timestamp.as_millis() as i64});
                             }
                         }
                         continue
                     }
                     let group=autopilot::group_chat(&chat);
                     if group{
-                        if !autopilot::enabled()||m.message.text_content().is_none(){continue}
-                        let Ok(p)=self.store.policy(&chat)else{continue};
-                        if !autopilot::group_policy(&p)||p["paused"]==true||!matches!(p["mode"].as_str(),Some("automatic"|"draft")){continue}
+                        autopilot::group_ingress_note("observed");
+                        if !autopilot::enabled()||m.message.text_content().is_none(){autopilot::group_ingress_note("unsupported");continue}
+                        let Ok(p)=self.store.policy(&chat)else{autopilot::group_ingress_note("policy_blocked");continue};
+                        if !autopilot::group_policy(&p)||p["paused"]==true||!matches!(p["mode"].as_str(),Some("automatic"|"draft")){autopilot::group_ingress_note("policy_blocked");continue}
                         autopilot::group_ingress_note("seen");
                         let owners=self.client.pn().into_iter().chain(self.client.lid()).map(|j|j.to_string()).collect::<Vec<_>>();
                         let context=m.message.context_info();
@@ -153,6 +170,7 @@ impl EventHandler for Observer {
                     let base=m.message.get_base_message();
                     if m.message.text_content().is_none()&&!base.image_message.is_set()&&!base.audio_message.is_set()&&!base.video_message.is_set()&&!base.document_message.is_set()&&!base.sticker_message.is_set(){continue}
                     let job=autopilot::Job{chat,id:m.info.id.to_string(),timestamp_ms:m.info.timestamp.as_millis() as i64};
+                    if !group{let Ok(p)=self.store.policy(&job.chat)else{autopilot::private_ingress_skipped();continue};if !autopilot::private_ingress_eligible(&p,&job,autopilot::enabled(),learning::enabled()){autopilot::private_ingress_skipped();continue}}
                     let queued=if group{self.store.enqueue_group_live(&job)}else{self.store.enqueue_live(&job)};
                     match queued{Ok(true)=>{if group{autopilot::group_ingress_note("enqueued");}let _=self.jobs.try_send(job);},Ok(false)=>{if group{autopilot::group_ingress_note("enqueue_rejected");}},Err(_)=>{if group{autopilot::group_ingress_note("enqueue_rejected");}autopilot::note_drop();self.errors.fetch_add(1,Ordering::Relaxed);}}
                 }
@@ -213,7 +231,7 @@ async fn auth(State(s):State<Arc<App>>,req:Request,next:Next)->Response {
     res
 }
 async fn health(State(s):State<Arc<App>>)->Json<Value> {
-    Json(json!({"release":concat!("v",env!("CARGO_PKG_VERSION"),"-native"),"guardian":s.guardian.status(),"session_count":1,"client_running":s.client_running.load(Ordering::Acquire),"connected":s.connected.load(Ordering::Acquire),"writes_enabled":s.writes,"ingest_errors":s.ingest_errors.load(Ordering::Relaxed),"production_ready":false,"mcp_parity":false,"gemini_voice_configured":std::env::var("V12_ENABLE_GEMINI").as_deref()==Ok("1")&&std::env::var_os("GEMINI_API_KEY").is_some(),"gemini_voice_verified":false}))
+    Json(json!({"release":concat!("v",env!("CARGO_PKG_VERSION"),"-native"),"guardian":s.guardian.status(),"session_count":1,"client_running":s.client_running.load(Ordering::Acquire),"connected":s.connected.load(Ordering::Acquire),"writes_enabled":s.writes,"ingest_errors":s.ingest_errors.load(Ordering::Relaxed),"production_ready":false,"mcp_parity":false,"gemini_voice_configured":std::env::var("V12_ENABLE_GEMINI").as_deref()==Ok("1")&&crate::credentials::var("GEMINI_API_KEY").ok().is_some(),"gemini_voice_verified":false}))
 }
 async fn pairing(State(s):State<Arc<App>>)->ApiResult<Json<Value>>{
     let q=s.qr.lock().map_err(|_|StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -252,6 +270,11 @@ fn normalize_mentions(values:&[String])->ApiResult<Vec<String>>{
     Ok(result)
 }
 fn outgoing_message(s:&App,jid:&Jid,text:&str,mentions:Vec<String>,quote:Option<&str>)->ApiResult<wa::Message>{
+    // An agent-generated command must never trigger the self-chat interpreter.
+    if organizer::owner_chat(&s.client,&jid.to_string()){
+        if command_engine::accepts(text)||command_engine::custom_candidate(text).is_some(){return Err(StatusCode::FORBIDDEN)}
+        s.store.mark_self_generated(text).map_err(|_|StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
     if mentions.is_empty()&&quote.is_none(){return Ok(wa::Message::text(text))}
     let mut context=if let Some(id)=quote{
         if id.is_empty()||id.len()>256{return Err(StatusCode::BAD_REQUEST)}
@@ -420,15 +443,14 @@ async fn dial(State(s):State<Arc<App>>,Json(q):Json<Dial>)->ApiResult<Json<Value
             context.as_array_mut().ok_or(StatusCode::UNPROCESSABLE_ENTITY)?.push(info);
         }
         config["shareable_context"]=context;}
-    if q.objective.is_some(){s.store.provider_reserve("live_session",1).map_err(|_|dial_failure(&s,"provider_budget",StatusCode::TOO_MANY_REQUESTS))?;}
     if q.objective.is_some(){config["live_model"]=json!(provider_http::selected_model(&s.store,"live").map_err(|_|StatusCode::BAD_GATEWAY)?);}
-    let session=match q.objective.as_deref(){Some(o)=>Some(gemini::connect(o,&config).await.map_err(|_|dial_failure(&s,"gemini_setup",StatusCode::BAD_GATEWAY))?),None=>None};
+    let session=match q.objective.as_deref(){Some(o)=>Some(gemini::connect(&s.store,o,&config,duration).await.map_err(|e|if e.to_string().contains("budget")||e.to_string().contains("price"){dial_failure(&s,"provider_budget",StatusCode::TOO_MANY_REQUESTS)}else{dial_failure(&s,"gemini_setup",StatusCode::BAD_GATEWAY)})?),None=>None};
     allow_write(&s)?;
     if !s.store.claim_bound(&request_id,&fp).map_err(|_|StatusCode::CONFLICT)?{let mut v=s.store.replay(&request_id,&fp).map_err(|_|StatusCode::CONFLICT)?.ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;v["call_id"]=v["message_id"].clone();return Ok(Json(v))}
     let (tx,rx)=async_channel::bounded::<Vec<i16>>(3);let (out_tx,out_rx)=async_channel::bounded::<Vec<i16>>(8);
     let flush=rx.clone();
     let voip=s.client.voip();
-    let handle=match voip.call(&peer).audio(rx,out_tx).start().await{Ok(h)=>h,Err(e)=>{let _=s.store.finish(&request_id,"unknown_no_retry","");return Err(dial_failure(&s,voip_failure_stage(&e),StatusCode::BAD_GATEWAY))}};
+    let handle=match tokio::time::timeout(Duration::from_secs(30),voip.call(&peer).audio(rx,out_tx).start()).await{Ok(Ok(h))=>h,Err(_)=>{let _=s.store.finish(&request_id,"unknown_no_retry","");return Err(dial_failure(&s,"voip_setup_timeout",StatusCode::GATEWAY_TIMEOUT))},Ok(Err(e))=>{let _=s.store.finish(&request_id,"unknown_no_retry","");return Err(dial_failure(&s,voip_failure_stage(&e),StatusCode::BAD_GATEWAY))}};
     let ai=session.is_some();
     let id=register_call(s.clone(),&mut slot,handle,tx.clone(),out_rx.clone(),ai,&recipient,"outbound",duration).await?;
     if s.store.finish(&request_id,"offer_sent",&id).is_err(){if let Some(c)=slot.as_ref(){let _=c.handle.terminate().await;}return Err(StatusCode::INTERNAL_SERVER_ERROR)}
@@ -448,16 +470,15 @@ async fn answer_impl(s:Arc<App>,id:String,objective:Option<String>)->ApiResult<J
     let (duration,ring,mut config)=if objective.is_some(){s.store.call_budget(600).map_err(|_|{if let Ok(mut offers)=s.offers.lock(){offers.remove(&id);}StatusCode::FORBIDDEN})?}else{(180,30,json!({}))};
     config["call_direction"]=json!("inbound");
     if objective.is_some(){config["shareable_context"]=json!(inbound_voice_context(&s,&call.from.to_string()).await); }
-    if objective.is_some(){s.store.provider_reserve("live_session",1).map_err(|_|{if let Ok(mut offers)=s.offers.lock(){offers.remove(&id);}StatusCode::TOO_MANY_REQUESTS})?;}
     if objective.is_some(){config["live_model"]=json!(provider_http::selected_model(&s.store,"live").map_err(|_|StatusCode::BAD_GATEWAY)?);}
-    let session=match objective.as_deref(){Some(o)=>match tokio::time::timeout(Duration::from_secs(30).saturating_sub(offered_at.elapsed()),gemini::connect(o,&config)).await{Ok(Ok(session))=>Some(session),_=>{if let Ok(mut offers)=s.offers.lock(){offers.remove(&id);}return Err(StatusCode::BAD_GATEWAY)}},None=>None};
+    let session=match objective.as_deref(){Some(o)=>match tokio::time::timeout(Duration::from_secs(30).saturating_sub(offered_at.elapsed()),gemini::connect(&s.store,o,&config,duration)).await{Ok(Ok(session))=>Some(session),_=>{if let Ok(mut offers)=s.offers.lock(){offers.remove(&id);}return Err(StatusCode::BAD_GATEWAY)}},None=>None};
     // Recheck the live offer after provider setup; a phone answer or manual decision may have removed it.
     if s.offers.lock().map_err(|_|StatusCode::INTERNAL_SERVER_ERROR)?.remove(&id).is_none()||offered_at.elapsed()>=Duration::from_secs(30){return Err(StatusCode::GONE)}
     allow_write(&s)?;
     let (tx,rx)=async_channel::bounded::<Vec<i16>>(3);let (out_tx,out_rx)=async_channel::bounded::<Vec<i16>>(8);
     let flush=rx.clone();
     let voip=s.client.voip();
-    let handle=voip.accept(&call).audio(rx,out_tx).start().await.map_err(|_|StatusCode::BAD_GATEWAY)?;
+    let handle=tokio::time::timeout(Duration::from_secs(30),voip.accept(&call).audio(rx,out_tx).start()).await.map_err(|_|StatusCode::GATEWAY_TIMEOUT)?.map_err(|_|StatusCode::BAD_GATEWAY)?;
     let ai=session.is_some();
     let id=register_call(s.clone(),&mut slot,handle,tx.clone(),out_rx.clone(),ai,&call.from.to_string(),"inbound",duration).await?;
     if let Some(session)=session{let h=slot.as_ref().unwrap().handle.clone();start_ai(h,session,out_rx,tx,flush,s.store.clone(),id.clone(),ring);}
@@ -468,7 +489,7 @@ fn start_ai(handle:Arc<CallHandle>,session:gemini::Socket,source:async_channel::
         // An outgoing offer is not an answered call. Do not speak into a dormant media plane.
         let ready=tokio::select!{
             _=handle.wait_ended()=>false,
-            r=tokio::time::timeout(Duration::from_secs(ring),async{
+            r=tokio::time::timeout_at(session.deadline().min(tokio::time::Instant::now()+Duration::from_secs(ring)),async{
                 while !handle.media_connected(){tokio::time::sleep(Duration::from_millis(100)).await;}
             })=>r.is_ok()
         };
@@ -634,6 +655,7 @@ async fn run_once()->Result<bool> {
     let sqlite=SqliteStore::open(root.join("whatsapp-rust.db").to_str().context("path")?).await.map_err(|_|anyhow::anyhow!("WhatsApp store open failed"))?;
     println!("v13: WhatsApp database opened");
     let store=Arc::new(Store::open(&root.join("copilot-rust.db"))?);
+    credentials::load(&store)?;
     println!("v13: Copilot database opened");
     // Training is an explicit offline CLI, not a production startup task.
     let connected=Arc::new(AtomicBool::new(false));let qr:Qr=Arc::new(Mutex::new(None));let offers:Offers=Arc::new(Mutex::new(HashMap::new()));let ingest_errors=Arc::new(AtomicU64::new(0));
@@ -660,7 +682,7 @@ async fn run_once()->Result<bool> {
     let (history_jobs,history_rx)=tokio::sync::mpsc::channel(4);
     let _history=tokio::spawn(history::run(store.clone(),ingest_errors.clone(),history_rx));
     let _subscription=client.subscribe_handler(Arc::new(Observer{connected:connected.clone(),qr:qr.clone(),offers:offers.clone(),seen_offers:Mutex::new(HashMap::new()),store:store.clone(),live_ready:AtomicBool::new(false),jobs,self_jobs,history_jobs,client:client.clone(),errors:ingest_errors.clone()}));
-    let state=Arc::new(App{root:root.clone(),guardian:Arc::new(guardian::Guardian::new(std::env::var("V14_GUARDIAN_RECOVERY").as_deref()==Ok("1"))),calendar:calendar::Calendar::new(root.clone())?,token,mcp_token,client,connected,qr,store,offers,call:AsyncMutex::new(None),writes:std::env::var("V12_ENABLE_WRITES").as_deref()==Ok("1"),ingest_errors,client_running:AtomicBool::new(true)});
+    let state=Arc::new(App{root:root.clone(),guardian:Arc::new(guardian::Guardian::new(std::env::var("V14_GUARDIAN_RECOVERY").as_deref()==Ok("1"))),calendar:calendar::Calendar::new(root.clone(),store.clone())?,token,mcp_token,client,connected,qr,store,offers,call:AsyncMutex::new(None),writes:std::env::var("V12_ENABLE_WRITES").as_deref()==Ok("1"),ingest_errors,client_running:AtomicBool::new(true)});
     gemini_decisions::qualify_startup(&state.store).await;
     let _guardian_monitor=tokio::spawn(guardian::monitor(state.clone()));
     let _adaptive_feedback=tokio::spawn(guardian::supervise_local(state.clone(),"adaptive_feedback",adaptive_feedback::run));
@@ -668,23 +690,24 @@ async fn run_once()->Result<bool> {
     let _memory_backfill=tokio::spawn(guardian::supervise_local(state.clone(),"memory_backfill",memory_backfill::run));
     let _learning_queue=tokio::spawn(guardian::supervise_local(state.clone(),"learning_queue",learning::run));
     let _group_directory=tokio::spawn(guardian::supervise_local(state.clone(),"group_directory",reads::run_group_directory));
-    let _backup=tokio::spawn(backup::scheduled(root.clone(),state.guardian.clone()));
+    let _backup=tokio::spawn(guardian::supervise_local(state.clone(),"backup_local",|s|async move{backup::scheduled(s.root.clone(),s.guardian.clone()).await}));
     let _push=tokio::spawn(push::run(state.clone()));
     let _bark=tokio::spawn(bark::run(state.clone()));
-    let _icloud_contacts=tokio::spawn(contacts_icloud::run(state.clone()));
+    let _icloud_contacts=tokio::spawn(guardian::supervise_local(state.clone(),"icloud_contacts",contacts_icloud::run));
     let monitor_state=state.clone();
     let _monitor=tokio::spawn(async move{let mut tick=tokio::time::interval(Duration::from_secs(300));loop{tick.tick().await;let st=monitor_state.store.clone();let connected=monitor_state.connected.load(Ordering::Acquire);let errors=monitor_state.ingest_errors.load(Ordering::Relaxed);let usage=st.provider_usage().unwrap_or(Value::Null);let rss=std::fs::read_to_string("/proc/self/status").ok().and_then(|v|v.lines().find(|l|l.starts_with("VmRSS:")).and_then(|l|l.split_whitespace().nth(1)).and_then(|v|v.parse::<u64>().ok()));println!("v13_monitor connected={connected} ingest_errors={errors} rss_kb={rss:?} provider_requests={} vectors={}",usage["reserved_provider_requests"],usage["cached_memory_vectors"]);}});
     let _auto=tokio::spawn(auto_answer(state.clone()));
     let _autopilot=tokio::spawn(autopilot::run(state.clone(),job_rx));
     let _organizer=tokio::spawn(organizer::run(state.clone()));
-    let _memory_index=tokio::spawn(semantic::index_worker(state.clone()));
+    let _proactive=tokio::spawn(guardian::supervise_local(state.clone(),"proactive_shadow",proactive::run));
+    let _memory_index=tokio::spawn(guardian::supervise_local(state.clone(),"semantic_index",semantic::index_worker));
     let _identity_index=tokio::spawn(people::identity_worker(state.clone()));
-    let _style_training=tokio::spawn(style_training::run(state.clone()));
-    let _calendar_availability=tokio::spawn(calendar::availability_worker(state.clone()));
+    let _style_training=tokio::spawn(guardian::supervise_local(state.clone(),"style_training",style_training::run));
+    let _calendar_availability=tokio::spawn(guardian::supervise_local(state.clone(),"calendar_availability",calendar::availability_worker));
     let _selfchat=tokio::spawn(organizer::run_self(state.clone(),self_rx));
     let _webhook=tokio::spawn(webhook::run(state.store.clone()));
     struct AbortWorkers(Vec<tokio::task::AbortHandle>);impl Drop for AbortWorkers{fn drop(&mut self){for h in &self.0{h.abort();}}}
-    let _workers=AbortWorkers(vec![_webhook.abort_handle(),_history.abort_handle(),_guardian_monitor.abort_handle(),_adaptive_feedback.abort_handle(),_memory_consolidation.abort_handle(),_memory_backfill.abort_handle(),_learning_queue.abort_handle(),_backup.abort_handle(),_push.abort_handle(),_monitor.abort_handle(),_auto.abort_handle(),_autopilot.abort_handle(),_organizer.abort_handle(),_memory_index.abort_handle(),_identity_index.abort_handle(),_style_training.abort_handle(),_calendar_availability.abort_handle(),_bark.abort_handle(),_icloud_contacts.abort_handle(),_selfchat.abort_handle()]);
+    let _workers=AbortWorkers(vec![_webhook.abort_handle(),_history.abort_handle(),_guardian_monitor.abort_handle(),_adaptive_feedback.abort_handle(),_memory_consolidation.abort_handle(),_memory_backfill.abort_handle(),_learning_queue.abort_handle(),_group_directory.abort_handle(),_backup.abort_handle(),_push.abort_handle(),_monitor.abort_handle(),_auto.abort_handle(),_autopilot.abort_handle(),_organizer.abort_handle(),_memory_index.abort_handle(),_identity_index.abort_handle(),_style_training.abort_handle(),_calendar_availability.abort_handle(),_bark.abort_handle(),_icloud_contacts.abort_handle(),_selfchat.abort_handle()]);
     let app=Router::new().route("/mcp",post(mcp::handle)).route("/mcp/",post(mcp::handle)).route("/mcp/compact",post(mcp::handle)).route("/mcp/compact/",post(mcp::handle)).route("/mcp/adaptive",post(mcp::handle)).route("/mcp/adaptive/",post(mcp::handle)).route("/mcp/full",post(mcp::handle)).route("/mcp/full/",post(mcp::handle)).route("/v12/pair.svg",get(operator::qr_svg)).route("/v12/health",get(health)).route("/v12/pair",get(pairing)).route("/v12/messages",get(recent)).route("/v12/send",post(send)).route("/v12/offers",get(pending_offers)).route("/v12/calls",post(dial)).route("/v12/calls/{id}/accept",post(answer)).route("/v12/calls/{id}/end",post(end)).route("/v12/calls/{id}/audio",post(audio_in).get(audio_out)).layer(axum::extract::DefaultBodyLimit::max(7_000_000)).layer(middleware::from_fn_with_state(state.clone(),auth)).with_state(state.clone()).merge(operator::public_routes()).merge(dashboard::routes(state.clone())).merge(calendar::routes(state.clone())).merge(client_api::routes(state.clone())).merge(rest_api::routes(state.clone())).merge(Router::new().route("/readyz",get(|State(s):State<Arc<App>>|async move{if s.connected.load(Ordering::Acquire){StatusCode::OK}else{StatusCode::SERVICE_UNAVAILABLE}})).with_state(state.clone()));
     let mut handle=bot.spawn();
     println!("v13: HTTP serving on {bind}:{port}");

@@ -1,5 +1,6 @@
 //! Native calendar transports. No credentials in responses/logs; no event writes here.
-use crate::App;
+use crate::{App,store::Store};
+use diesel::{RunQueryDsl,sql_query,QueryableByName,Connection,SqliteConnection,sql_types::Text};
 use anyhow::{Result,Context,ensure,bail};
 use axum::{Router,extract::{State,Query},response::{IntoResponse,Response},routing::get,http::{StatusCode,header}};
 use base64::{Engine as _,engine::general_purpose::URL_SAFE_NO_PAD};
@@ -7,7 +8,7 @@ use chrono::{DateTime,Utc,NaiveDate,NaiveDateTime,TimeZone,Datelike,Duration as 
 use serde::Deserialize;
 use serde_json::{Value,json};
 use sha2::{Sha256,Digest};
-use std::{collections::{BTreeMap,HashSet},sync::Arc,path::PathBuf,time::{Duration,Instant},fs::{self,OpenOptions},io::Write,os::unix::fs::OpenOptionsExt};
+use std::{collections::{BTreeMap,HashSet},sync::Arc,path::PathBuf,time::{Duration,Instant},fs};
 use tokio::sync::Mutex;
 use reqwest::{Client,Url,Method};
 const DAV:&str="DAV:";
@@ -16,12 +17,12 @@ const SCOPE:&str="https://www.googleapis.com/auth/calendar.events.freebusy";
 const MAX:usize=262144;
 pub fn handles(n:&str)->bool{matches!(n,"icloud_calendar_discover"|"icloud_calendar_probe"|"icloud_calendar_status"|"google_calendar_status"|"google_calendar_connect"|"google_calendar_disconnect")}
 pub fn plan_read(n:&str)->bool{matches!(n,"icloud_calendar_status"|"google_calendar_status")}
-struct Pending{hash:[u8;32],verifier:String,expires:Instant,redirect:String,generation:u64}
+struct Pending{hash:[u8;32],verifier:String,expires:Instant,redirect:String,generation:u64,credential_revision:i64,client_id:String}
 #[derive(Default)]struct OAuth{pending:Option<Pending>,generation:u64}
 #[derive(Default)]struct Apple{collections:BTreeMap<String,String>,names:BTreeMap<String,String>,last_probe:Option<(Instant,Vec<String>,Value)>}
-pub struct Calendar{root:PathBuf,http:Client,apple:Mutex<Apple>,oauth:Mutex<OAuth>}
+pub struct Calendar{root:PathBuf,store:Arc<Store>,http:Client,apple:Mutex<Apple>,oauth:Mutex<OAuth>}
 impl Calendar{
-    pub fn new(root:PathBuf)->Result<Self>{Ok(Self{root,http:Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(7)).build()?,apple:Mutex::new(Apple::default()),oauth:Mutex::new(OAuth::default())})}
+    pub fn new(root:PathBuf,store:Arc<Store>)->Result<Self>{Ok(Self{root,store,http:Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(7)).build()?,apple:Mutex::new(Apple::default()),oauth:Mutex::new(OAuth::default())})}
     fn tokenfile(&self)->PathBuf{self.root.join("google-calendar-oauth.json")}
 }
 async fn limited(mut r:reqwest::Response,max:usize)->Result<Vec<u8>>{
@@ -34,7 +35,8 @@ fn safe_apple(base:&Url,href:&str)->Result<Url>{
     let valid=host=="caldav.icloud.com"||host.strip_suffix("-caldav.icloud.com").and_then(|h|h.strip_prefix('p')).is_some_and(|p|!p.is_empty()&&p.bytes().all(|b|b.is_ascii_digit()));
     ensure!(valid&&u.scheme()=="https"&&u.username().is_empty()&&u.password().is_none()&&u.port_or_known_default()==Some(443)&&u.query().is_none()&&u.fragment().is_none(),"unexpected Apple location");Ok(u)
 }
-fn apple_credentials()->Result<(String,String)>{let u=std::env::var("ICLOUD_CALENDAR_USER")?;let p=std::env::var("ICLOUD_CALENDAR_APP_PASSWORD")?;ensure!(!u.is_empty()&&!p.is_empty(),"credentials missing");Ok((u,p))}
+fn apple_credentials()->Result<(String,String)>{let (u,p)=crate::credentials::pair("ICLOUD_CALENDAR")?;ensure!(!u.is_empty()&&!p.is_empty(),"credentials missing");Ok((u,p))}
+fn auto_discover()->bool{std::env::var("ICLOUD_CALENDAR_AUTO_DISCOVER").as_deref()==Ok("1")||crate::credentials::dashboard_managed("ICLOUD_CALENDAR")}
 fn xml(body:&str)->Result<roxmltree::Document<'_>>{ensure!(body.len()<=MAX&&!body.contains('\0')&&!body.to_ascii_uppercase().contains("<!DOCTYPE")&&!body.to_ascii_uppercase().contains("<!ENTITY"),"unsafe XML");Ok(roxmltree::Document::parse(body)?)}
 fn tag(n:roxmltree::Node<'_, '_>,ns:&str,name:&str)->bool{n.is_element()&&n.tag_name().namespace()==Some(ns)&&n.tag_name().name()==name}
 fn child<'a,'b>(n:roxmltree::Node<'a,'b>,ns:&str,name:&str)->Option<roxmltree::Node<'a,'b>>{n.children().find(|x|tag(*x,ns,name))}
@@ -56,7 +58,10 @@ async fn propfind(c:&Calendar,u:&str,p:&str,mut url:Url,depth:u8,fields:&str)->R
     }bail!("redirect limit")
 }
 async fn discover(c:&Calendar)->Result<Vec<Value>>{
-    let (u,p)=apple_credentials()?;let start=Url::parse("https://caldav.icloud.com/")?;
+    let (u,p)=apple_credentials()?;discover_with(c,&u,&p).await
+}
+async fn discover_with(c:&Calendar,u:&str,p:&str)->Result<Vec<Value>>{
+    let start=Url::parse("https://caldav.icloud.com/")?;
     let (b,r)=propfind(c,&u,&p,start,0,"<d:current-user-principal/>").await?;
     let principal=safe_apple(&b,&property_href(&r,DAV,"current-user-principal")?)?;
     let (b,r)=propfind(c,&u,&p,principal,0,"<c:calendar-home-set/>").await?;
@@ -73,9 +78,88 @@ async fn discover(c:&Calendar)->Result<Vec<Value>>{
         found.insert(alias.clone(),json!({"alias":alias,"display_name":name,"collection_url":url}));
     }Ok(found.into_values().collect())
 }
-fn collections(a:&Apple)->Result<BTreeMap<String,String>>{
+// Owner-selected aliases persist; only Apple discovery supplies collection URLs.
+#[derive(Clone,serde::Serialize,Deserialize)]
+struct AppleSelection{revision:u64,credential_revision:i64,aliases:Vec<String>}
+#[derive(QueryableByName)]struct AppleSelectionRow{#[diesel(sql_type=Text)]body:String}
+pub fn init(c:&mut SqliteConnection)->Result<()>{sql_query("CREATE TABLE IF NOT EXISTS v18_apple_selection(id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL)").execute(c)?;sql_query("CREATE TABLE IF NOT EXISTS v18_google_consent(id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL)").execute(c)?;Ok(())}
+fn validate_aliases(ids:&[String])->Result<()>{
+    ensure!((1..=5).contains(&ids.len()),"select 1 to 5 calendars");
+    let mut seen=HashSet::new();
+    for a in ids{ensure!(a.len()==16&&a.starts_with("cal_")&&a.as_bytes()[4..].iter().all(|b|b.is_ascii_digit()||matches!(*b,b'a'..=b'f'))&&seen.insert(a),"invalid or duplicate calendar alias");}
+    Ok(())
+}
+fn decode_selection(row:AppleSelectionRow)->Result<AppleSelection>{
+    ensure!(row.body.len()<=4096,"invalid calendar selection");
+    let s:AppleSelection=serde_json::from_str(&row.body)?;
+    ensure!(s.revision>0&&s.credential_revision>0,"invalid calendar selection");validate_aliases(&s.aliases)?;Ok(s)
+}
+fn selection_db_read(c:&mut SqliteConnection)->Result<Option<AppleSelection>>{
+    sql_query("SELECT body FROM v18_apple_selection WHERE id=1").load::<AppleSelectionRow>(c)?.pop().map(decode_selection).transpose()
+}
+fn selection_read(c:&Calendar)->Result<Option<AppleSelection>>{
+    let mut conn=c.store.read()?;selection_db_read(&mut conn)
+}
+fn selection_write(c:&Calendar,s:&AppleSelection,expected:u64)->Result<()>{
+    let mut conn=c.store.0.lock()?;
+    conn.transaction::<_,anyhow::Error,_>(|conn|{
+        ensure!(selection_db_read(conn)?.map(|s|s.revision).unwrap_or(0)==expected,"calendar selection changed");
+        sql_query("INSERT INTO v18_apple_selection(id,body) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body").bind::<Text,_>(serde_json::to_string(s)?).execute(conn)?;
+        Ok(())
+    })
+}
+fn select_discovered(rows:&[Value],aliases:&[String])->Result<(BTreeMap<String,String>,BTreeMap<String,String>)>{
+    validate_aliases(aliases)?;
+    let mut urls=BTreeMap::new();let mut names=BTreeMap::new();let mut seen=HashSet::new();
+    for alias in aliases{
+        let mut matches=rows.iter().filter(|r|r["alias"].as_str()==Some(alias.as_str()));
+        let r=matches.next().context("calendar not discovered")?;ensure!(matches.next().is_none(),"ambiguous calendar alias");
+        let raw=r["collection_url"].as_str().context("missing collection")?;
+        let url=safe_apple(&Url::parse("https://caldav.icloud.com/")?,raw)?;
+        ensure!(url.path()!="/"&&url.path().ends_with('/')&&seen.insert(url.clone()),"invalid collection");
+        urls.insert(alias.clone(),url.to_string());names.insert(alias.clone(),r["display_name"].as_str().unwrap_or("").to_owned());
+    }
+    Ok((urls,names))
+}
+async fn refresh_apple(c:&Calendar,a:&mut Apple)->Result<()>{
+    let saved=selection_read(c)?;let revision=crate::credentials::revision("ICLOUD_CALENDAR");
+    if let Some(s)=&saved{ensure!(s.credential_revision==revision&&crate::credentials::dashboard_managed("ICLOUD_CALENDAR"),"calendar selection must be confirmed again");}
+    else{ensure!(!crate::credentials::dashboard_managed("ICLOUD_CALENDAR")&&auto_discover(),"explicit calendar selection required");}
+    let rows=tokio::time::timeout(Duration::from_secs(20),discover(c)).await??;
+    ensure!(crate::credentials::revision("ICLOUD_CALENDAR")==revision,"calendar credentials changed");
+    let aliases=if let Some(s)=saved{s.aliases}else{rows.iter().filter_map(|r|r["alias"].as_str().map(str::to_owned)).collect()};
+    let (urls,names)=select_discovered(&rows,&aliases)?;a.collections=urls;a.names=names;a.last_probe=None;Ok(())
+}
+pub async fn dashboard_selection_list(c:&Calendar)->Result<Value>{
+    let a=c.apple.lock().await;let revision=crate::credentials::revision("ICLOUD_CALENDAR");
+    ensure!(revision>0&&crate::credentials::dashboard_managed("ICLOUD_CALENDAR"),"configure iCloud credentials in Connections first");
+    let saved=selection_read(c)?;
+    let rows=tokio::time::timeout(Duration::from_secs(20),discover(c)).await??;
+    ensure!(crate::credentials::revision("ICLOUD_CALENDAR")==revision,"calendar credentials changed");
+    let selected=saved.as_ref().map(|s|s.aliases.clone()).unwrap_or_else(||collections(c,&a).unwrap_or_default().into_keys().collect());
+    Ok(json!({"calendars":rows.iter().map(|r|json!({"alias":r["alias"],"display_name":r["display_name"]})).collect::<Vec<_>>(),"selected":selected,"revision":saved.as_ref().map(|s|s.revision).unwrap_or(0),"credential_revision":revision,"reconfirmation_required":saved.as_ref().is_some_and(|s|s.credential_revision!=revision),"events_read":false}))
+}
+pub async fn dashboard_selection_save(c:&Calendar,v:&Value,session_valid:impl FnOnce()->bool)->Result<Value>{
+    ensure!(v["confirmed"]==true,"calendar selection confirmation required");
+    let aliases:Vec<String>=serde_json::from_value(v["aliases"].clone())?;validate_aliases(&aliases)?;
+    let mut a=c.apple.lock().await;let revision=crate::credentials::revision("ICLOUD_CALENDAR");
+    ensure!(revision>0&&crate::credentials::dashboard_managed("ICLOUD_CALENDAR")&&v["credential_revision"].as_i64()==Some(revision),"calendar credentials changed");
+    let current=selection_read(c)?.map(|s|s.revision).unwrap_or(0);
+    ensure!(v["expected_revision"].as_u64()==Some(current),"calendar selection changed");
+    let rows=tokio::time::timeout(Duration::from_secs(20),discover(c)).await??;
+    let (urls,names)=select_discovered(&rows,&aliases)?;
+    ensure!(crate::credentials::revision("ICLOUD_CALENDAR")==revision,"calendar credentials changed");
+    ensure!(session_valid(),"owner session expired");
+    let next=AppleSelection{revision:current.checked_add(1).context("calendar selection revision overflow")?,credential_revision:revision,aliases};
+    selection_write(c,&next,current)?;a.collections=urls;a.names=names;a.last_probe=None;
+    Ok(json!({"saved":true,"revision":next.revision,"selected":next.aliases,"events_read":false,"live_verified":false}))
+}
+fn collections(c:&Calendar,a:&Apple)->Result<BTreeMap<String,String>>{
     let raw=std::env::var("ICLOUD_CALENDAR_COLLECTIONS").unwrap_or_default();
-    let m:BTreeMap<String,String>=if raw.is_empty(){if std::env::var("ICLOUD_CALENDAR_AUTO_DISCOVER").as_deref()==Ok("1"){a.collections.clone()}else{BTreeMap::new()}}else{serde_json::from_str(&raw)?};
+    let m:BTreeMap<String,String>=if let Some(s)=selection_read(c)?{
+        ensure!(s.credential_revision==crate::credentials::revision("ICLOUD_CALENDAR")&&crate::credentials::dashboard_managed("ICLOUD_CALENDAR"),"calendar selection must be confirmed again");
+        ensure!(a.collections.len()==s.aliases.len()&&s.aliases.iter().all(|id|a.collections.contains_key(id)),"calendar selection not loaded");a.collections.clone()
+    }else if crate::credentials::dashboard_managed("ICLOUD_CALENDAR"){bail!("explicit calendar selection required")}else if raw.is_empty(){if auto_discover(){a.collections.clone()}else{BTreeMap::new()}}else{serde_json::from_str(&raw)?};
     ensure!((1..=5).contains(&m.len()),"select 1 to 5 calendars");
     let base=Url::parse("https://caldav.icloud.com/")?;let mut urls=HashSet::new();
     for (alias,url) in &m{ensure!(!alias.is_empty()&&alias.len()<=64&&alias.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'||b==b'-'),"invalid alias");let u=safe_apple(&base,url)?;ensure!(u.path()!="/"&&u.path().ends_with('/')&&urls.insert(u),"invalid collection");}
@@ -334,12 +418,8 @@ pub fn day_reply(v:&Value)->&'static str{
 async fn report(c:&Calendar,u:&str,p:&str,url:&str,a:DateTime<Utc>,b:DateTime<Utc>)->Result<&'static str>{Ok(report_periods(c,u,p,url,a,b).await?.0)}
 async fn selected(c:&Calendar)->Result<BTreeMap<String,String>>{
     let mut state=c.apple.lock().await;
-    if collections(&state).is_err()&&std::env::var("ICLOUD_CALENDAR_AUTO_DISCOVER").as_deref()==Ok("1"){
-        let rows=discover(c).await?;ensure!((1..=5).contains(&rows.len()),"calendar selection required");
-        state.names=rows.iter().filter_map(|r|Some((r["alias"].as_str()?.to_owned(),r["display_name"].as_str()?.to_owned()))).collect();
-        state.collections=rows.iter().filter_map(|r|Some((r["alias"].as_str()?.to_owned(),r["collection_url"].as_str()?.to_owned()))).collect();
-    }
-    collections(&state)
+    if collections(c,&state).is_err()&&auto_discover(){refresh_apple(c,&mut state).await?;}
+    collections(c,&state)
 }
 fn requested_range(v:&Value)->Result<(DateTime<Utc>,DateTime<Utc>)>{
     let a=DateTime::parse_from_rfc3339(v["start"].as_str().context("start required")?)?.with_timezone(&Utc);
@@ -398,9 +478,9 @@ pub async fn book(s:&App,meeting:&Value,request:&Value)->Result<Value>{
     Ok(json!({"state":state,"external_event_id":remote,"calendar_alias":alias,"meeting_id":id,"retry_unknown":false,"availability_checked":true}))
 }
 async fn apple_status(c:&Calendar)->Value{
-    let a=c.apple.lock().await;let configured=apple_credentials().is_ok();let m=collections(&a).ok().filter(|_|configured);let ids=m.as_ref().map(|m|m.keys().cloned().collect::<Vec<_>>()).unwrap_or_default();
+    let a=c.apple.lock().await;let configured=apple_credentials().is_ok();let m=collections(c,&a).ok().filter(|_|configured);let ids=m.as_ref().map(|m|m.keys().cloned().collect::<Vec<_>>()).unwrap_or_default();
     let last=a.last_probe.as_ref().filter(|(t,k,_)|t.elapsed()<Duration::from_secs(86400)&&*k==ids).map(|(_,_,v)|v.clone());
-    json!({"configured":m.is_some(),"credentials_present":configured,"calendar_ids":ids,"calendar_count":ids.len(),"auto_discover":std::env::var("ICLOUD_CALENDAR_AUTO_DISCOVER").as_deref()==Ok("1"),"live_verified":last.as_ref().is_some_and(|v|v["live_verified"]==true),"last_probe":last,"writes":std::env::var("V12_ENABLE_ICLOUD_WRITES").as_deref()==Ok("1")&&m.is_some(),"native_write_targets_configured":std::env::var("V12_ENABLE_ICLOUD_WRITES").as_deref()==Ok("1")&&m.is_some()})
+    json!({"configured":m.is_some(),"credentials_present":configured,"calendar_ids":ids,"calendar_count":ids.len(),"auto_discover":auto_discover(),"live_verified":last.as_ref().is_some_and(|v|v["live_verified"]==true),"last_probe":last,"writes":std::env::var("V12_ENABLE_ICLOUD_WRITES").as_deref()==Ok("1")&&m.is_some(),"native_write_targets_configured":std::env::var("V12_ENABLE_ICLOUD_WRITES").as_deref()==Ok("1")&&m.is_some()})
 }
 fn probe_error_code(error:&anyhow::Error)->&'static str{
     // Do not return provider bodies, event fields, URLs or credentials.
@@ -419,13 +499,8 @@ fn probe_error_code(error:&anyhow::Error)->&'static str{
 }
 async fn probe(c:&Calendar)->Result<Value>{
     let mut a=c.apple.lock().await;
-    if collections(&a).is_err()&&std::env::var("ICLOUD_CALENDAR_AUTO_DISCOVER").as_deref()==Ok("1"){
-        let rows=tokio::time::timeout(Duration::from_secs(20),discover(c)).await??;
-        ensure!((1..=5).contains(&rows.len()),"calendar selection required");
-        a.names=rows.iter().filter_map(|r|Some((r["alias"].as_str()?.to_owned(),r["display_name"].as_str()?.to_owned()))).collect();
-        a.collections=rows.iter().filter_map(|r|Some((r["alias"].as_str()?.to_owned(),r["collection_url"].as_str()?.to_owned()))).collect();
-    }
-    let urls=collections(&a)?;let ids=urls.keys().cloned().collect::<Vec<_>>();let (u,p)=apple_credentials()?;
+    if collections(c,&a).is_err()&&auto_discover(){refresh_apple(c,&mut a).await?;}
+    let urls=collections(c,&a)?;let ids=urls.keys().cloned().collect::<Vec<_>>();let (u,p)=apple_credentials()?;
     let start=Utc::now();let end=start+CD::days(1);
     let res=futures_util::future::join_all(urls.values().map(|url|report(c,&u,&p,url,start,end))).await;
     let ok=res.iter().all(Result::is_ok);
@@ -434,17 +509,41 @@ async fn probe(c:&Calendar)->Result<Value>{
     a.last_probe=Some((Instant::now(),ids,v.clone()));Ok(v)
 }
 fn google_cfg()->Result<(String,String,Url)>{
-    let id=std::env::var("GOOGLE_OAUTH_CLIENT_ID")?;let secret=std::env::var("GOOGLE_OAUTH_CLIENT_SECRET")?;
+    let (id,secret)=crate::credentials::pair("GOOGLE_OAUTH")?;
     let redirect=Url::parse(&std::env::var("V12_GOOGLE_OAUTH_REDIRECT_URI").context("native callback URL must be configured")?)?;
     ensure!(!id.is_empty()&&!secret.is_empty()&&redirect.scheme()=="https"&&redirect.username().is_empty()&&redirect.password().is_none()&&redirect.query().is_none()&&redirect.fragment().is_none()&&redirect.path()=="/oauth/google/callback","invalid native OAuth configuration");
     Ok((id,secret,redirect))
 }
+#[derive(QueryableByName)]struct GoogleConsentRow{#[diesel(sql_type=Text)]body:String}
+fn saved_consent(st:&Store)->Result<Option<Value>>{
+ let mut c=st.read()?;let row=sql_query("SELECT body FROM v18_google_consent WHERE id=1").load::<GoogleConsentRow>(&mut *c)?.pop();
+ row.map(|r|serde_json::from_str::<Value>(&r.body).map_err(Into::into)).transpose()
+}
+fn store_consent(st:&Store,body:&Value)->Result<()>{
+ ensure!(body.is_null()||body["encrypted"]==1&&body["ciphertext"].is_string()&&body.to_string().len()<=64_000,"encrypted consent required");
+ let mut c=st.0.lock()?;sql_query("INSERT INTO v18_google_consent(id,body) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body").bind::<Text,_>(body.to_string()).execute(&mut *c)?;Ok(())
+}
 fn token(c:&Calendar,id:&str)->Option<Value>{
-    let path=c.tokenfile();let metadata=fs::symlink_metadata(&path).ok()?;if !metadata.is_file()||metadata.len()>32_000{return None}
-    let v:Value=serde_json::from_slice(&fs::read(path).ok()?).ok()?;
-    if v["scope"]==SCOPE&&v["client_id"]==id&&v["refresh_token"].as_str().is_some_and(|s|!s.is_empty()){Some(v)}else{None}
+ // A null SQLite row is a durable disconnect marker: never revive a stale file.
+ let saved=saved_consent(&c.store).ok()?;let legacy=saved.is_none();
+ let raw=if let Some(v)=saved{v}else{
+  let path=c.tokenfile();let metadata=fs::symlink_metadata(&path).ok()?;if !metadata.is_file()||metadata.len()>64_000{return None}
+  serde_json::from_slice(&fs::read(path).ok()?).ok()?
+ };
+ let rev=crate::credentials::revision("GOOGLE_OAUTH");
+ let mut v=if raw["encrypted"]==1{let v=crate::credentials::reveal_google_token(&raw).ok()?;if v["credential_revision"]!=rev{return None}v}else{if !legacy||rev!=0{return None}raw};
+ if v["scope"]!=SCOPE||v["client_id"]!=id||!v["refresh_token"].as_str().is_some_and(|s|!s.is_empty()&&s.len()<=16000){return None}
+ if legacy{
+  v["credential_revision"]=json!(rev);
+  // Never import plaintext into SQLite. A missing vault requires renewed consent.
+  let encrypted=crate::credentials::protect_google_token(&v).ok()?;
+  store_consent(&c.store,&encrypted).ok()?;
+  let _=fs::remove_file(c.tokenfile());
+ }
+ Some(v)
 }
 async fn google_call_context(c:&Calendar,v:&Value,a:DateTime<Utc>,b:DateTime<Utc>)->Result<Value>{
+    let _guard=c.oauth.lock().await;
     let (id,secret,_)=google_cfg()?;let stored=token(c,&id).context("Google Calendar consent required")?;
     let refresh=stored["refresh_token"].as_str().context("missing refresh token")?;
     let aliases=v["calendar_ids"].as_array().context("calendar IDs required")?;
@@ -453,7 +552,6 @@ async fn google_call_context(c:&Calendar,v:&Value,a:DateTime<Utc>,b:DateTime<Utc
     let allowed=std::env::var("V12_GOOGLE_CALENDAR_IDS").unwrap_or_else(|_|"primary".into());
     let allow=allowed.split(',').map(str::trim).collect::<HashSet<_>>();
     let mut ids=Vec::new();for alias in aliases{let id=alias.as_str().context("invalid ID")?;ensure!(allow.contains(id)&&!ids.contains(&id),"calendar not selected");ids.push(id);}
-    let _guard=c.oauth.lock().await;
     let r=c.http.post("https://oauth2.googleapis.com/token").form(&[("client_id",id.as_str()),("client_secret",secret.as_str()),("refresh_token",refresh),("grant_type","refresh_token")]).send().await?;
     ensure!(r.status().is_success(),"Google refresh failed");let access:Value=serde_json::from_slice(&limited(r,32_000).await?)?;
     let access=access["access_token"].as_str().context("missing access token")?;
@@ -475,9 +573,9 @@ async fn google_status(c:&Calendar)->Value{
     match google_cfg(){Ok((id,_,redirect))=>json!({"configured":true,"connected":token(c,&id).is_some(),"scope":SCOPE,"redirect_uri":redirect.as_str(),"writes":false,"provider_verified":false}),Err(_)=>json!({"configured":false,"connected":false,"scope":SCOPE,"writes":false,"status":"native_callback_configuration_required"})}
 }
 async fn google_begin(c:&Calendar)->Result<Value>{
-    let (id,_,redirect)=google_cfg()?;let nonce=URL_SAFE_NO_PAD.encode(rand::random::<[u8;32]>());let verifier=URL_SAFE_NO_PAD.encode(rand::random::<[u8;64]>());let challenge=URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-    let mut o=c.oauth.lock().await;o.generation+=1;
-    o.pending=Some(Pending{hash:Sha256::digest(nonce.as_bytes()).into(),verifier,expires:Instant::now()+Duration::from_secs(600),redirect:redirect.to_string(),generation:o.generation});
+    let mut o=c.oauth.lock().await;let (id,_,redirect)=google_cfg()?;let nonce=URL_SAFE_NO_PAD.encode(rand::random::<[u8;32]>());let verifier=URL_SAFE_NO_PAD.encode(rand::random::<[u8;64]>());let challenge=URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    o.generation+=1;
+    o.pending=Some(Pending{hash:Sha256::digest(nonce.as_bytes()).into(),verifier,expires:Instant::now()+Duration::from_secs(600),redirect:redirect.to_string(),generation:o.generation,credential_revision:crate::credentials::revision("GOOGLE_OAUTH"),client_id:id.clone()});
     let mut auth=Url::parse("https://accounts.google.com/o/oauth2/v2/auth")?;
     auth.query_pairs_mut().extend_pairs([("client_id",id.as_str()),("redirect_uri",redirect.as_str()),("response_type","code"),("scope",SCOPE),("access_type","offline"),("prompt","consent"),("state",&nonce),("code_challenge",&challenge),("code_challenge_method","S256")]);
     Ok(json!({"status":"consent_required","authorization_url":auth.as_str(),"expires_in":600,"scope":SCOPE}))
@@ -487,14 +585,14 @@ async fn finish(c:&Calendar,q:Callback)->Result<()>{
     ensure!(q.error.is_none(),"consent declined");let nonce=q.state.context("state required")?;let code=q.code.context("code required")?;
     ensure!(nonce.len()<=128&&!code.is_empty()&&code.len()<=4096,"invalid callback");
     let pending={let mut o=c.oauth.lock().await;let p=o.pending.as_ref().context("no pending consent")?;let digest:[u8;32]=Sha256::digest(nonce.as_bytes()).into();use subtle::ConstantTimeEq;ensure!(bool::from(digest.ct_eq(&p.hash))&&p.expires>Instant::now(),"invalid state");o.pending.take().unwrap()};
-    let (id,secret,redirect)=google_cfg()?;ensure!(redirect.as_str()==pending.redirect,"redirect changed");
+    let (id,secret,redirect)=google_cfg()?;ensure!(redirect.as_str()==pending.redirect&&id==pending.client_id&&crate::credentials::revision("GOOGLE_OAUTH")==pending.credential_revision,"OAuth configuration changed");
     let r=c.http.post("https://oauth2.googleapis.com/token").form(&[("code",code.as_str()),("client_id",id.as_str()),("client_secret",secret.as_str()),("redirect_uri",redirect.as_str()),("grant_type","authorization_code"),("code_verifier",pending.verifier.as_str())]).send().await?;
     ensure!(r.status().is_success(),"token exchange failed");let v:Value=serde_json::from_slice(&limited(r,32_000).await?)?;
     let scopes=v["scope"].as_str().unwrap_or("").split_whitespace().collect::<HashSet<_>>();ensure!(scopes==HashSet::from([SCOPE]),"wrong consent scope");
     let refresh=v["refresh_token"].as_str().filter(|v|!v.is_empty()&&v.len()<=16000).context("refresh token missing")?;
-    let o=c.oauth.lock().await;ensure!(pending.generation==o.generation,"consent cancelled");
-    let tmp=c.root.join(format!(".google-oauth-{}",URL_SAFE_NO_PAD.encode(rand::random::<[u8;16]>())));
-    let result=(||->Result<()>{let mut f=OpenOptions::new().create_new(true).write(true).mode(0o600).open(&tmp)?;f.write_all(json!({"refresh_token":refresh,"scope":SCOPE,"client_id":id}).to_string().as_bytes())?;f.sync_all()?;fs::rename(&tmp,c.tokenfile())?;fs::File::open(&c.root)?.sync_all()?;Ok(())})();let _=fs::remove_file(tmp);result
+    let o=c.oauth.lock().await;ensure!(pending.generation==o.generation&&crate::credentials::revision("GOOGLE_OAUTH")==pending.credential_revision,"consent cancelled");
+    let encrypted=crate::credentials::protect_google_token(&json!({"refresh_token":refresh,"scope":SCOPE,"client_id":id,"credential_revision":pending.credential_revision}))?;
+    store_consent(&c.store,&encrypted)?;let _=fs::remove_file(c.tokenfile());Ok(())
 }
 async fn callback(State(s):State<Arc<App>>,Query(q):Query<Callback>)->Response{
     let ok=finish(&s.calendar,q).await.is_ok();
@@ -509,14 +607,20 @@ pub async fn availability_worker(s:Arc<App>){
         if !s.client_running.load(std::sync::atomic::Ordering::Acquire){return}
         s.guardian.begin("calendar_availability");
         let outcome=if apple_credentials().is_err()||
-            (std::env::var("ICLOUD_CALENDAR_AUTO_DISCOVER").as_deref()!=Ok("1")&&std::env::var("ICLOUD_CALENDAR_COLLECTIONS").unwrap_or_default().is_empty()){
+            (!auto_discover()&&std::env::var("ICLOUD_CALENDAR_COLLECTIONS").unwrap_or_default().is_empty()){
             Outcome::Skipped
         }else{
             let result=tokio::time::timeout(Duration::from_secs(40),probe(&s.calendar)).await;
             match result{
                 Ok(Ok(v)) if v["live_verified"]==true=>Outcome::Healthy,
-                Ok(Ok(_))=>Outcome::Failed, // Keep per-calendar failure evidence.
-                _=>{s.calendar.apple.lock().await.last_probe=None;Outcome::Failed}
+                Ok(Ok(_))=>{
+                    // Re-discover only when auto-discovery is already authorized.
+                    // Never expand a fixed explicit calendar collection.
+                    let mut a=s.calendar.apple.lock().await;
+                    if auto_discover()&&(crate::credentials::dashboard_managed("ICLOUD_CALENDAR")||std::env::var("ICLOUD_CALENDAR_COLLECTIONS").unwrap_or_default().is_empty()){a.collections.clear();a.names.clear();}
+                    Outcome::Failed
+                },
+                _=>{let mut a=s.calendar.apple.lock().await;a.last_probe=None;if auto_discover()&&(crate::credentials::dashboard_managed("ICLOUD_CALENDAR")||std::env::var("ICLOUD_CALENDAR_COLLECTIONS").unwrap_or_default().is_empty()){a.collections.clear();a.names.clear();}Outcome::Failed}
             }
         };
         let delay=s.guardian.finish("calendar_availability",outcome);
@@ -533,7 +637,7 @@ pub async fn invoke(s:Arc<App>,n:&str,_a:Value)->Result<Value>{
         "icloud_calendar_probe"=>match tokio::time::timeout(Duration::from_secs(40),probe(c)).await{Ok(Ok(v))=>Ok(v),_=>{c.apple.lock().await.last_probe=None;Ok(json!({"status":"unavailable","configured":apple_status(c).await["configured"],"live_verified":false,"writes":false}))}},
         "google_calendar_status"=>Ok(google_status(c).await),
         "google_calendar_connect"=>google_begin(c).await,
-        "google_calendar_disconnect"=>{let mut o=c.oauth.lock().await;o.generation+=1;o.pending=None;match fs::remove_file(c.tokenfile()){Ok(())=>{},Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},Err(e)=>return Err(e.into())};Ok(json!({"connected":false,"provider_revoked":false,"events_modified":false}))}
+        "google_calendar_disconnect"=>{let mut o=c.oauth.lock().await;o.generation+=1;o.pending=None;store_consent(&c.store,&Value::Null)?;match fs::remove_file(c.tokenfile()){Ok(())=>{},Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},Err(e)=>return Err(e.into())};Ok(json!({"connected":false,"provider_revoked":false,"events_modified":false}))}
         _=>bail!("unsupported calendar tool")
     }
 }
@@ -555,3 +659,64 @@ pub async fn invoke(s:Arc<App>,n:&str,_a:Value)->Result<Value>{
 }
 
 #[cfg(test)]mod agenda_intent_tests{use super::*;#[test]fn ranges_are_local_and_bounded(){let d=NaiveDate::from_ymd_opt(2026,12,4).unwrap();assert_eq!(period_dates(d,"tomorrow").unwrap().0,NaiveDate::from_ymd_opt(2026,12,5).unwrap());assert_eq!(period_dates(d,"weekend").unwrap().1,NaiveDate::from_ymd_opt(2026,12,7).unwrap());assert!(period_dates(d,"invalid").is_err());assert_eq!(agenda_period("Hai lezione domani?"),Some("tomorrow"));assert_eq!(agenda_period("Ti va una pizza sabato?"),Some("saturday"));assert_eq!(agenda_period("Sei libero questa settimana?"),Some("this_week"));assert_eq!(agenda_period("Ti ricordi che esame ho domani?"),None);assert_eq!(agenda_period("Domani ho un esame"),None);}}
+
+pub async fn preview_slot(s:&App,v:&Value)->Result<Value>{
+ let (a,b)=requested_range(v)?;let urls=selected(&s.calendar).await?;
+ ensure!(!urls.is_empty(),"no selected calendars");
+ let (u,p)=apple_credentials()?;let periods=futures_util::future::join_all(urls.values().map(|url|report_periods(&s.calendar,&u,&p,url,a,b))).await;
+ let verified=periods.iter().all(|r|r.is_ok());
+ let busy=periods.iter().filter_map(|r|r.as_ref().ok()).any(|r|!r.1.is_empty());
+ Ok(json!({"simulation":true,"external_actions_executed":false,"start":a.to_rfc3339(),"end":b.to_rfc3339(),"verified":verified,"busy":if busy{Some(true)}else if verified{Some(false)}else{None},"available":if busy{Some(false)}else if verified{Some(true)}else{None},"calendars_checked":periods.len(),"calendars_failed":periods.iter().filter(|r|r.is_err()).count(),"event_details_shared":false}))
+}
+
+pub async fn verify_credentials(c:&Calendar,user:&str,password:&str)->Result<Value>{let rows=tokio::time::timeout(Duration::from_secs(30),discover_with(c,user,password)).await??;ensure!(!rows.is_empty(),"no calendars found");Ok(json!({"verified":true,"calendars_discovered":rows.len(),"external_actions_executed":false,"selection_required":rows.len()>5}))}
+pub async fn save_apple_config(s:&App,value:Option<&str>,rev:i64)->Result<Value>{let mut a=s.calendar.apple.lock().await;let result=crate::credentials::save(&s.store,"ICLOUD_CALENDAR",value,rev)?;*a=Apple::default();Ok(result)}
+
+pub fn verify_google_config()->Result<Value>{
+ let redirect=Url::parse(&std::env::var("V12_GOOGLE_OAUTH_REDIRECT_URI").context("native callback URL must be configured")?)?;
+ ensure!(redirect.scheme()=="https"&&redirect.username().is_empty()&&redirect.password().is_none()&&redirect.query().is_none()&&redirect.fragment().is_none()&&redirect.path()=="/oauth/google/callback","invalid native OAuth callback");
+ Ok(json!({"verified":false,"format_valid":true,"oauth_consent_required":true,"redirect_uri":redirect.as_str()}))
+}
+pub async fn save_google_config(s:&App,value:Option<&str>,rev:i64)->Result<Value>{
+ let mut o=s.calendar.oauth.lock().await;
+ let result=crate::credentials::save(&s.store,"GOOGLE_OAUTH",value,rev)?;
+ o.generation+=1;o.pending=None;
+ // Previously issued tokens are revision-bound and unusable after rotation
+ // even if the local encrypted file cannot immediately be removed.
+ store_consent(&s.store,&Value::Null)?;
+ let removed=match fs::remove_file(s.calendar.tokenfile()){Ok(())=>true,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>true,Err(_)=>false};
+ let mut result=result;result["previous_local_token_removed"]=json!(removed);result["provider_revoked"]=json!(false);Ok(result)
+}
+
+#[cfg(test)]mod v18_selection_tests{use super::*;
+#[test]fn selects_only_explicit_discovered_aliases(){
+ let rows=(0..7).map(|i|json!({"alias":format!("cal_{i:012x}"),"display_name":"fixture","collection_url":format!("https://caldav.icloud.com/c{i}/")})).collect::<Vec<_>>();
+ let ids=vec!["cal_000000000001".to_owned(),"cal_000000000006".to_owned()];
+ let (urls,names)=select_discovered(&rows,&ids).unwrap();assert_eq!(urls.len(),2);assert_eq!(names.len(),2);assert!(!urls.contains_key("cal_000000000000"));
+ assert!(select_discovered(&rows,&[ids[0].clone(),ids[0].clone()]).is_err());assert!(select_discovered(&rows,&["cal_000000000009".into()]).is_err());assert!(select_discovered(&rows,&[]).is_err());assert!(select_discovered(&rows,&(0..6).map(|i|format!("cal_{i:012x}")).collect::<Vec<_>>()).is_err());
+ let mut bad=rows.clone();bad[1]["collection_url"]=json!("https://evil.invalid/c/");assert!(select_discovered(&bad,&ids).is_err());
+}
+}
+
+#[cfg(test)]mod v18_selection_db_tests{use super::*;
+#[test]fn selection_is_in_snapshot_database(){
+ let mut conn=SqliteConnection::establish(":memory:").unwrap();init(&mut conn).unwrap();
+ assert!(selection_db_read(&mut conn).unwrap().is_none());
+ let s=AppleSelection{revision:1,credential_revision:2,aliases:vec!["cal_000000000001".into()]};
+ sql_query("INSERT INTO v18_apple_selection(id,body) VALUES(1,?)").bind::<Text,_>(serde_json::to_string(&s).unwrap()).execute(&mut conn).unwrap();
+ let stored=selection_db_read(&mut conn).unwrap().unwrap();assert_eq!(stored.revision,1);assert_eq!(stored.credential_revision,2);assert_eq!(stored.aliases,s.aliases);
+ sql_query("UPDATE v18_apple_selection SET body='invalid' WHERE id=1").execute(&mut conn).unwrap();assert!(selection_db_read(&mut conn).is_err());
+}}
+
+pub async fn simulate_slots(s:&App,v:&Value)->Result<Value>{
+ let rows=v["slots"].as_array().context("simulation slots required")?;
+ ensure!((1..=4).contains(&rows.len()),"simulation slot limit");
+ let intervals=rows.iter().map(requested_range).collect::<Result<Vec<_>>>()?;
+ let live=v["check_live"]==true;
+ let reports=if live{futures_util::future::join_all(rows.iter().map(|r|preview_slot(s,r))).await.into_iter().map(|r|r.unwrap_or_else(|_|json!({"verified":false,"available":null,"busy":null}))).collect::<Vec<_>>()}else{vec![Value::Null;rows.len()]};
+ let slots=intervals.iter().enumerate().map(|(i,(a,b))|{let overlaps=intervals.iter().enumerate().filter(|(j,(x,y))|*j!=i&&a<y&&x<b).map(|(j,_)|j).collect::<Vec<_>>();
+ json!({"index":i,"start":a.to_rfc3339(),"end":b.to_rfc3339(),"overlaps":overlaps,"calendar":reports[i],"possible":if !overlaps.is_empty(){Some(false)}else{reports[i]["available"].as_bool()}})}).collect::<Vec<_>>();
+ Ok(json!({"simulation":true,"slots":slots,"live_calendar_checked":live,"historical_calendar_reconstructed":false,"external_actions_executed":false,"calendar_writes":false}))
+}
+
+#[cfg(test)]mod v18_google_consent_tests{use super::*;#[test]fn encrypted_record_and_disconnect_survive_reopen(){let dir=tempfile::tempdir().unwrap();let path=dir.path().join("test.db");{let st=Store::open(&path).unwrap();assert!(saved_consent(&st).unwrap().is_none());assert!(store_consent(&st,&json!({"refresh_token":"fixture"})).is_err());store_consent(&st,&json!({"encrypted":1,"ciphertext":"fixture-sealed","slot":"fixture"})).unwrap();}let st=Store::open(&path).unwrap();assert_eq!(saved_consent(&st).unwrap().unwrap()["ciphertext"],"fixture-sealed");store_consent(&st,&Value::Null).unwrap();drop(st);let st=Store::open(&path).unwrap();assert_eq!(saved_consent(&st).unwrap(),Some(Value::Null));}}

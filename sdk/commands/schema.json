@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Bea V18 local declarative command registry",
+  "type": "array",
+  "maxItems": 32,
+  "items": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "name",
+      "description",
+      "operation"
+    ],
+    "properties": {
+      "name": {
+        "type": "string",
+        "pattern": "^/[a-z][a-z0-9_-]{1,31}$",
+        "not": {
+          "enum": [
+            "/help",
+            "/status",
+            "/memory",
+            "/why",
+            "/start",
+            "/stop",
+            "/pause",
+            "/forget",
+            "/wa"
+          ]
+        }
+      },
+      "description": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 160
+      },
+      "operation": {
+        "enum": [
+          "status",
+          "memory",
+          "why",
+          "project",
+          "budget",
+          "work"
+        ]
+      },
+      "fixed_argument": {
+        "type": "string",
+        "maxLength": 128
+      }
+    }
+  }
+}

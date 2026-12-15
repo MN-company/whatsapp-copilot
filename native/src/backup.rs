@@ -19,38 +19,52 @@ pub async fn online(root:std::path::PathBuf)->Result<Value>{
     let result=tokio::task::spawn_blocking(move||{let _guard=guard;create(&root)}).await?;
     result
 }
+// A successful integrity check is not a new recovery point.
+const SNAPSHOT_MAX_AGE_SECS:i64=3600;
+fn snapshot_fresh(v:&Value,now:chrono::DateTime<chrono::Utc>)->bool{
+    v["verified_copy_present"]==true&&v["application_restore_tested"]==true&&
+        v["created_at"].as_str().and_then(|t|chrono::DateTime::parse_from_rfc3339(t).ok())
+        .is_some_and(|t|{let age=now.signed_duration_since(t.with_timezone(&chrono::Utc)).num_seconds();(0..SNAPSHOT_MAX_AGE_SECS).contains(&age)})
+}
+const EXTERNAL_INTERVAL_SECS:i64=21600;
+fn external_remaining(v:&Value,now:chrono::DateTime<chrono::Utc>)->Option<u64>{
+    if v["off_volume"]!=true||v["external_restore_tested"]!=true||v["external_active_key_verified"]!=true{return None}
+    let created=chrono::DateTime::parse_from_rfc3339(v["external_created_at"].as_str()?).ok()?;
+    let age=now.signed_duration_since(created.with_timezone(&chrono::Utc)).num_seconds();
+    (0..EXTERNAL_INTERVAL_SECS).contains(&age).then(||(EXTERNAL_INTERVAL_SECS-age) as u64)
+}
 pub async fn scheduled(root:std::path::PathBuf,guardian:std::sync::Arc<crate::guardian::Guardian>){
     use crate::guardian::Outcome;
     use std::time::{Duration,Instant};
-    // Keep local and external work sequential. Never accelerate external PUTs.
-    let mut last_external:Option<Instant>=None;
+    // Keep local and external work sequential. External sync first reads and
+    // authenticates the alternate slot; the last verified slot is protected.
+    let mut next_external=Instant::now();
     loop {
         guardian.begin("backup_local");
         let valid=tokio::task::spawn_blocking({let root=root.clone();move||status(&root)}).await;
-        let fresh=matches!(valid,Ok(Ok(ref v)) if v["verified_copy_present"]==true&&v["application_restore_tested"]==true&&v["created_at"].as_str().and_then(|t|chrono::DateTime::parse_from_rfc3339(t).ok()).is_some_and(|t|{let age=chrono::Utc::now().signed_duration_since(t.with_timezone(&chrono::Utc));age.num_seconds()>=0&&age.num_hours()<24}));
+        let fresh=matches!(valid,Ok(Ok(ref v)) if snapshot_fresh(v,chrono::Utc::now()));
         let local_ok=if fresh {true} else {match online(root.clone()).await{
             Ok(v)=>v["verified_copy_present"]==true&&v["application_restore_tested"]==true,
             Err(_)=>false,
         }};
         let delay=guardian.finish("backup_local",if local_ok{Outcome::Healthy}else{Outcome::Failed});
-        let external_due=last_external.is_none_or(|t|t.elapsed()>=Duration::from_secs(3600));
+        let external_due=Instant::now()>=next_external;
         if external_due {
             guardian.begin("backup_external");
             let mut config=json!({});
             crate::external_backup::decorate(&root,&mut config);
+            let remaining=external_remaining(&config,chrono::Utc::now());
             let outcome=if config["external_configured"]!=true || !local_ok {
                 Outcome::Skipped
-            } else if crate::external_backup::sync(&root).await.is_ok() {
+            } else if remaining.is_some() || crate::external_backup::sync(&root).await.is_ok() {
                 Outcome::Healthy
             } else {
                 Outcome::Failed
             };
-            let _=guardian.finish("backup_external",outcome);
-            // Even an ambiguous provider result waits the normal interval.
-            // If no local backup was available, allow verification after local recovery.
-            if local_ok || config["external_configured"]!=true {last_external=Some(Instant::now());}
+            let retry=guardian.finish_with_delay("backup_external",outcome,remaining);
+            next_external=Instant::now()+if !local_ok{delay}else{retry};
         }
-        let external_delay=last_external.map(|t|Duration::from_secs(3600).saturating_sub(t.elapsed())).unwrap_or(delay);
+        let external_delay=next_external.saturating_duration_since(Instant::now());
         // An overdue external check must never override local failure backoff.
         let sleep=if local_ok{delay.min(external_delay).max(Duration::from_secs(1))}else{delay};
         tokio::time::sleep(sleep).await;
@@ -72,8 +86,8 @@ pub fn create(root:&Path)->Result<Value>{
             files.push(json!({"name":n,"bytes":fs::metadata(&out)?.len(),"sha256":digest(&out)?}));
         }
         // Restore a disposable copy of the Copilot database using the actual application schema.
-        let drill=tmp.join("restore-drill.db");fs::copy(tmp.join("copilot-rust.db"),&drill)?;let restored=crate::store::Store::open(&drill)?;let _=restored.counts()?;drop(restored);verify(&drill)?;fs::remove_file(&drill)?;
-        let manifest=json!({"status":"verified_local","verified_copy_present":true,"off_volume":false,"restore_drill":"copilot_schema_open_and_counts","application_restore_tested":true,"snapshot":name,"files":files,"created_at":chrono::Utc::now().to_rfc3339(),"session_included":true});
+        let drill=tmp.join("restore-drill.db");fs::copy(tmp.join("copilot-rust.db"),&drill)?;let restored=crate::store::Store::open(&drill)?;let _=restored.counts()?;let _=restored.v18_cost_status()?;let _=restored.v18_price_status()?;let _=crate::command_engine::extension_status(&restored)?;let _=crate::coordination::list(&restored)?;drop(restored);verify(&drill)?;fs::remove_file(&drill)?;
+        let manifest=json!({"status":"verified_local","verified_copy_present":true,"off_volume":false,"restore_drill":"copilot_schema_open_counts_and_v18_settings","vault_key_included":false,"google_consent_storage":"encrypted_database_row_when_migrated","application_restore_tested":true,"snapshot":name,"files":files,"created_at":chrono::Utc::now().to_rfc3339(),"session_included":true});
         let p=dir.join("latest.tmp");let _=fs::remove_file(&p);let mut f=OpenOptions::new().create_new(true).write(true).mode(0o600).open(&p)?;f.write_all(manifest.to_string().as_bytes())?;f.sync_all()?;fs::rename(p,dir.join("latest.json"))?;fs::File::open(&dir)?.sync_all()?;
         // Keep only the latest verified native snapshot; never remove legacy data.
         for entry in fs::read_dir(&dir)?{let entry=entry?;let n=entry.file_name().to_string_lossy().to_string();if n!=name&&n.starts_with("snapshot-")&&n[9..].bytes().all(|b|b.is_ascii_digit())&&entry.file_type()?.is_dir(){let _=fs::remove_dir_all(entry.path());}}
@@ -94,3 +108,15 @@ pub fn status(root:&Path)->Result<Value>{
     v["verified_copy_present"]=json!(present);v["verified_at_creation"]=json!(true);v["hash_rechecked_on_status"]=json!(true);if !present{v["status"]=json!("snapshot_missing_or_changed");}crate::external_backup::decorate(root,&mut v);Ok(v)
 }
 #[cfg(test)]mod tests{use super::*;#[test]fn offline_snapshot(){let root=std::env::temp_dir().join(format!("v12-backup-{}",std::process::id()));let _=fs::remove_dir_all(&root);fs::create_dir(&root).unwrap();for n in ["copilot-rust.db","whatsapp-rust.db"]{let mut c=SqliteConnection::establish(root.join(n).to_str().unwrap()).unwrap();sql_query("CREATE TABLE t(id INTEGER)").execute(&mut c).unwrap();}assert_eq!(create(&root).unwrap()["verified_copy_present"],true);assert_eq!(status(&root).unwrap()["verified_copy_present"],true);let v=status(&root).unwrap();let p=root.join("backups").join(v["snapshot"].as_str().unwrap()).join("copilot-rust.db");let mut data=fs::read(&p).unwrap();data[0]^=1;fs::write(&p,data).unwrap();assert_eq!(status(&root).unwrap()["verified_copy_present"],false);fs::remove_dir_all(root).unwrap();}}
+
+#[cfg(test)]mod freshness_tests{use super::*;
+#[test]fn verified_snapshot_still_expires_hourly(){
+ let now=chrono::DateTime::parse_from_rfc3339("2026-12-14T20:00:00Z").unwrap().with_timezone(&chrono::Utc);
+ for (age,expected) in [(-1,false),(0,true),(3599,true),(3600,false),(21600,false)]{
+ let v=json!({"verified_copy_present":true,"application_restore_tested":true,"created_at":(now-chrono::Duration::seconds(age)).to_rfc3339()});
+ assert_eq!(snapshot_fresh(&v,now),expected);
+ }
+ assert!(!snapshot_fresh(&json!({"verified_copy_present":false,"application_restore_tested":true,"created_at":now.to_rfc3339()}),now));
+}}
+
+#[cfg(test)]mod external_schedule_tests{use super::*;#[test]fn restart_respects_verified_six_hour_window(){let now=chrono::Utc::now();let v=json!({"off_volume":true,"external_restore_tested":true,"external_active_key_verified":true,"external_created_at":(now-chrono::Duration::hours(5)).to_rfc3339()});assert_eq!(external_remaining(&v,now),Some(3600));assert_eq!(external_remaining(&v,now+chrono::Duration::hours(1)),None);let mut bad=v;bad["external_active_key_verified"]=json!(false);assert_eq!(external_remaining(&bad,now),None);}}

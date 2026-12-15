@@ -41,11 +41,15 @@ fn vapid(k:&SigningKey,u:&Url)->Result<String>{
     let signature:Signature=k.sign(token.as_bytes());
     Ok(format!("vapid t={}.{}, k={}",token,B64.encode(signature.to_bytes()),public(k)))
 }
-fn table(c:&mut diesel::SqliteConnection)->Result<()>{sql_query("CREATE TABLE IF NOT EXISTS push_subscriptions(endpoint TEXT PRIMARY KEY,created INTEGER NOT NULL)").execute(c)?;Ok(())}
+fn table(c:&mut diesel::SqliteConnection)->Result<()>{sql_query("CREATE TABLE IF NOT EXISTS push_subscriptions(endpoint TEXT PRIMARY KEY,created INTEGER NOT NULL)").execute(c)?;sql_query("CREATE TABLE IF NOT EXISTS v18_push_cursor(id INTEGER PRIMARY KEY CHECK(id=1),seq INTEGER NOT NULL)").execute(c)?;Ok(())}
+fn activity_max(c:&mut diesel::SqliteConnection)->Result<i64>{Ok(sql_query("SELECT COALESCE(MAX(seq),0) AS value FROM activity WHERE kind IN ('autopilot','notification')").get_result::<Number>(c)?.value)}
+fn baseline(c:&mut diesel::SqliteConnection)->Result<()> {let seq=activity_max(c)?;sql_query("INSERT OR IGNORE INTO v18_push_cursor(id,seq) VALUES(1,?)").bind::<BigInt,_>(seq).execute(c)?;Ok(())}
 impl Store{
     fn push_register(&self,u:&Url)->Result<()>{
         let mut c=self.0.lock().map_err(|_|anyhow::anyhow!("store unavailable"))?;
         table(&mut c)?;c.transaction::<(),anyhow::Error,_>(|c|{
+            baseline(c)?;
+            if sql_query("SELECT COUNT(*) AS value FROM push_subscriptions").get_result::<Number>(c)?.value==0{let seq=activity_max(c)?;sql_query("UPDATE v18_push_cursor SET seq=? WHERE id=1").bind::<BigInt,_>(seq).execute(c)?;}
             sql_query("INSERT OR REPLACE INTO push_subscriptions(endpoint,created) VALUES(?,?)").bind::<Text,_>(u.as_str()).bind::<BigInt,_>(now()).execute(c)?;
             sql_query("DELETE FROM push_subscriptions WHERE endpoint IN(SELECT endpoint FROM push_subscriptions ORDER BY created DESC,rowid DESC LIMIT -1 OFFSET 10)").execute(c)?;Ok(())
         })
@@ -57,6 +61,13 @@ impl Store{
     fn push_endpoints(&self)->Result<Vec<Url>>{
         let mut c=self.0.lock().map_err(|_|anyhow::anyhow!("store unavailable"))?;table(&mut c)?;
         Ok(sql_query("SELECT endpoint AS value FROM push_subscriptions LIMIT 10").load::<TextRow>(&mut *c)?.iter().filter_map(|r|endpoint(&r.value).ok()).collect())
+    }
+    fn init_push_cursor(&self)->Result<()>{let mut c=self.0.lock().map_err(|_|anyhow::anyhow!("store unavailable"))?;table(&mut c)?;c.transaction::<(),anyhow::Error,_>(baseline)}
+    fn claim_push_batch(&self,at_ms:i64)->Result<bool>{
+        let mut c=self.0.lock().map_err(|_|anyhow::anyhow!("store unavailable"))?;table(&mut c)?;
+        c.transaction::<bool,anyhow::Error,_>(|c|{baseline(c)?;let last=sql_query("SELECT seq AS value FROM v18_push_cursor WHERE id=1").get_result::<Number>(c)?.value;let latest=activity_max(c)?;if latest<=last{return Ok(false)}
+            let fresh=sql_query("SELECT COUNT(*) AS value FROM activity WHERE seq>? AND kind IN ('autopilot','notification') AND created_ms>=? AND created_ms<=?").bind::<BigInt,_>(last).bind::<BigInt,_>(at_ms.saturating_sub(600_000)).bind::<BigInt,_>(at_ms).get_result::<Number>(c)?.value;
+            sql_query("UPDATE v18_push_cursor SET seq=? WHERE id=1").bind::<BigInt,_>(latest).execute(c)?;Ok(fresh>0)})
     }
     pub(crate) fn notification_cursor(&self)->Result<i64>{
         let mut c=self.0.lock().map_err(|_|anyhow::anyhow!("store unavailable"))?;
@@ -73,10 +84,12 @@ async fn deliver(st:&Store,client:&Client,u:&Url)->Result<Value>{
 }
 fn http()->Result<Client>{Ok(Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(8)).build()?)}
 pub async fn invoke(s:&App,n:&str,a:&Value)->Result<Value>{
+    if n=="push_status"{return Ok(status(&s.store))}
     if n=="push_key"{return Ok(json!({"application_server_key":public(&key(&s.store)?)}))}
     let u=endpoint(a["endpoint"].as_str().context("endpoint required")?)?;
     match n{
         "push_register"=>{s.store.push_register(&u)?;Ok(json!({"ok":true}))}
+        "push_device_status"=>Ok(json!({"registered":s.store.push_endpoints()?.contains(&u),"delivery_verified":false})),
         "push_remove"=>{s.store.push_remove(&u)?;Ok(json!({"ok":true}))}
         "push_test"=>{ensure!(s.store.push_endpoints()?.contains(&u),"subscription required");deliver(&s.store,&http()?,&u).await}
         _=>anyhow::bail!("unknown push action")
@@ -85,12 +98,11 @@ pub async fn invoke(s:&App,n:&str,a:&Value)->Result<Value>{
 pub async fn run(s:Arc<App>){
     let Ok(client)=http()else{return};
     RUNNING.store(true,Ordering::Release);let _running=Running;
-    let mut last=s.store.notification_cursor().unwrap_or(0);
+    // First initialization takes a baseline; existing cursor survives restart.
+    if s.store.init_push_cursor().is_err(){return}
     loop{
         tokio::time::sleep(Duration::from_secs(60)).await;
-        let Ok(cursor)=s.store.notification_cursor()else{continue};
-        if cursor<=last{continue}
-        last=cursor;
+        if !matches!(s.store.claim_push_batch(chrono::Utc::now().timestamp_millis()),Ok(true)){continue}
         // A single generic notification per minute, no chat content, no retry.
         if let Ok(urls)=s.store.push_endpoints(){for u in urls{if deliver(&s.store,&client,&u).await.is_err(){REJECTED.fetch_add(1,Ordering::Relaxed);}}}
     }
@@ -109,3 +121,5 @@ pub async fn run(s:Arc<App>){
 }
 fn hex_fixture()->Vec<u8>{let s="046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5";(0..s.len()).step_by(2).map(|i|u8::from_str_radix(&s[i..i+2],16).unwrap()).collect()}
 }
+
+#[cfg(test)]mod v18_cursor_tests{use super::*;#[test]fn persistent_claim_skips_history_and_never_replays(){let st=Store::open(std::path::Path::new(":memory:")).unwrap();let u=endpoint("https://web.push.apple.com/fixture").unwrap();let t=chrono::Utc::now().timestamp_millis();let insert=|at:i64|{let mut c=st.0.lock().unwrap();sql_query("INSERT INTO activity(kind,record_id,state,created_ms) VALUES('notification','fixture','new',?)").bind::<BigInt,_>(at).execute(&mut *c).unwrap();};insert(t);st.push_register(&u).unwrap();assert!(!st.claim_push_batch(t).unwrap());insert(t);assert!(st.claim_push_batch(t).unwrap());assert!(!st.claim_push_batch(t).unwrap());insert(t-700000);assert!(!st.claim_push_batch(t).unwrap());}}

@@ -50,11 +50,12 @@ function renderLoginMode(configured,session=false,passkeyCount=0,passkeysEnabled
 async function refreshLoginMode(){const epoch=generation;try{const d=await call("account_status");if(epoch===generation)renderLoginMode(d.password_configured===true,d.authenticated===true,d.passkey_count||0,d.passkeys_enabled===true)}catch(e){if(epoch===generation){$("login-intro").textContent="Impossibile verificare l’accesso. Riprova.";}}}
 async function enterSession(){
   const s=await call("session_status");authenticated=true;updatePrivacyShield();startEvents();$("login").hidden=true;$("app").hidden=$("logout").hidden=$("nav-search").hidden=false;forgetOldAccess();
-  showPage("today"); const results=await Promise.allSettled([refresh(),openNotificationRoute()]); const errors=results.filter(r=>r.status==="rejected").map(r=>r.reason?.message||"Dati non disponibili"); if(errors.length)notice("Accesso riuscito. Alcuni dati non sono disponibili: "+errors.join(" · "));
+  showPage("today"); const results=await Promise.allSettled([refresh(),openNotificationRoute(),loadV18Release()]); const errors=results.filter(r=>r.status==="rejected").map(r=>r.reason?.message||"Dati non disponibili"); if(errors.length)notice("Accesso riuscito. Alcuni dati non sono disponibili: "+errors.join(" · "));
   return s;
 }
 async function signIn(password,access=""){
   generation++;
+  $("blind-review").replaceChildren();
   if(passwordConfigured===null){await refreshLoginMode();if(passwordConfigured===null)throw Error("Accesso non disponibile. Riprova.");}
   if(passwordConfigured){await call("session_login",{password},20000)}
   else{const code=enrollmentCode||access||oldAccess();if(!setupSession&&!code)throw Error("Apri il link di attivazione personale o inserisci il codice.");await call("account_setup",{password},20000,code);enrollmentCode="";passwordConfigured=true;forgetOldAccess()}
@@ -178,3 +179,22 @@ document.addEventListener("visibilitychange",()=>{if(document.hidden){stopEvents
 if ("serviceWorker" in navigator) {
   navigator.serviceWorker.register("/sw.js").catch(() => {});
 }
+
+let v18ReleaseRequest=0;
+function resetV18Release(){v18ReleaseRequest++;$("v18-release-panel").open=false;$("v18-release-state").textContent="Verifica versione del backend…";$("v18-release-features").replaceChildren();}
+async function loadV18Release(){
+ const epoch=generation,seq=++v18ReleaseRequest;
+ const panel=$("v18-release-panel"),status=$("v18-release-state"),root=$("v18-release-features");
+ status.textContent="Verifica versione del backend…";root.replaceChildren();
+ try{
+  const v=await call("v18_release_status");
+  if(epoch!==generation||seq!==v18ReleaseRequest||!authenticated)return;
+  if(v.api_version!==18){status.textContent="Interfaccia V18 · backend non compatibile. Le funzioni V18 non sono verificate.";panel.open=true;return;}
+  status.textContent="Interfaccia V18 · backend V18 · "+(v.release_ready===true?"qualificato":"sviluppo, qualificazione in corso")+".";
+  for(const [name,value] of [["Credenziali",v.vault_ready?"Archivio cifrato disponibile":"Archivio da configurare"],["Budget",v.budget_configured?"Configurato":"Non configurato"],["Memorie",v.memory_free_only?"Solo provider gratuiti":"Percorso Gemini"],["Comandi self-chat",v.self_chat_enabled?"Attivi":"Disattivati"],["Calendario iCloud",v.icloud_verified?"Disponibilità verificata":"Da configurare o verificare"],["Iniziative","Solo proposte, nessun invio autonomo"],["Benchmark",v.benchmark_cases+" casi sintetici disponibili"]]){
+   const line=node("p");line.append(node("strong",name+": "),document.createTextNode(value));root.append(line);
+  }
+  root.append(node("p","La presenza di una funzione non certifica i test live o la disponibilità in produzione.","muted"));
+ }catch(e){if(epoch!==generation||seq!==v18ReleaseRequest||!authenticated)return;status.textContent="Interfaccia V18 · backend non verificato o precedente. Nessuna nuova funzionalità è certificata.";panel.open=true;}
+}
+$("v18-release-refresh").onclick=()=>manage($("v18-release-refresh"),loadV18Release);

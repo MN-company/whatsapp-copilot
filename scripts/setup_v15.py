@@ -45,14 +45,12 @@ def configuration(domain, api_key, setup_hash):
         "V12_ENABLE_GEMINI": "1" if api_key else "0",
         "V15_BEA_MICRO_ENABLED": "0",
         "V15_BEA_MICRO_GATEWAY_BYPASS": "0",
-        "V15_SYSTEM1_SHADOW": "0",
-        "V15_BEA_CONTEXT_ENABLED": "0",
-        "V17_MEMORY_RETROSPECTIVE_PROVIDER": "0",
+        "V15_SYSTEM1_SHADOW": "1",
         "V12_BACKUP_KEY": secrets.token_hex(32),
     }
     if api_key:
         values["GEMINI_API_KEY"] = api_key
-        values.update({"V12_ENABLE_GEMINI_DRAFT":"1","V12_ENABLE_SEMANTIC":"1","V13_ENABLE_LEARNING":"1","V15_MEMORY_BACKFILL":"1","V15_MEMORY_GEMINI":"1","V15_MEMORY_DAILY_REQUESTS":"24","V16_GEMINI_DECISIONS":"1"})
+        values.update({"V12_ENABLE_GEMINI_DRAFT":"1","V12_ENABLE_SEMANTIC":"1","V13_ENABLE_LEARNING":"1","V15_MEMORY_BACKFILL":"1","V15_MEMORY_GEMINI":"1","V15_MEMORY_DAILY_REQUESTS":"24"})
     return values
 
 def write_new(path, values):
@@ -144,7 +142,7 @@ def main():
             code = refresh_setup_grant(ENV,values)
             subprocess.run(compose_command()+["up","-d","--no-build"],cwd=ROOT,check=True)
         except (subprocess.CalledProcessError,ValueError):
-            print("Installation incomplete. Private configuration preserved. See the recovery instructions in docs/V17-SELFHOST.md.")
+            print("Installation incomplete. Private configuration preserved. See the recovery instructions in docs/V15-SELFHOST.md.")
             raise SystemExit(1)
     print("Created private configuration:", ENV)
     print("Run/resume:", " ".join(compose_command()+["up","-d"]+([] if args.image else ["--build"])))

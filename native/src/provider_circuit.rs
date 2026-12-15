@@ -82,7 +82,7 @@ impl Permit{
 impl Drop for Permit{fn drop(&mut self){self.complete(Outcome::Neutral);}}
 pub fn classify(reason:&str)->Outcome{
     match reason{
-        "provider_timeout"|"provider_transport"|"provider_rate_limit"|"provider_unavailable"|"provider_invalid_json"|"provider_invalid_decision"|"provider_empty_output"|"provider_incomplete"|"provider_output_limit"|"provider_response_too_large"=>Outcome::Transient,
+        "provider_timeout"|"provider_transport"|"provider_rate_limit"|"provider_unavailable"|"provider_invalid_json"|"provider_invalid_decision"|"provider_empty_output"|"provider_incomplete"|"provider_output_limit"|"provider_response_too_large"|"provider_free_cost_unverified"|"provider_model_mismatch"=>Outcome::Transient,
         _=>Outcome::Neutral
     }
 }

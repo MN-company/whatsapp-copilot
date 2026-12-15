@@ -1,52 +1,31 @@
 # Bea — WhatsApp Copilot
 
-![Version](https://img.shields.io/badge/version-17.0.0--rc.2-orange)
-[![Rust](https://img.shields.io/badge/Rust-native-000000?logo=rust&logoColor=white)](https://www.rust-lang.org/)
-[![Docker](https://img.shields.io/badge/Docker-self--hosted-2496ED?logo=docker&logoColor=white)](https://www.docker.com/)
-[![MCP](https://img.shields.io/badge/MCP-95%20tool%20contracts-555555)](https://modelcontextprotocol.io/)
-[![Stars](https://img.shields.io/github/stars/MN-company/whatsapp-copilot)](https://github.com/MN-company/whatsapp-copilot/stargazers)
+**V18.0.0-alpha.1 — development candidate.** Native Rust backend, owner dashboard, and self-hosted installation. The existing V17 main branch remains the previous public candidate until coordinated promotion.
 
-Bea is a personal AI assistant for WhatsApp. It remembers conversations, helps you reply in your own style and takes care of chats you choose to delegate.
+Bea is a personal WhatsApp assistant with exact-chat delegation, source-backed memory proposals, human takeover, voice and media handling, and calendar availability. This snapshot adds:
 
-## Features
+- Credential configuration in the owner dashboard, encrypted credential vault, and explicit calendar selection.
+- Budget-aware Gemini/OpenRouter generation, exact-model spending ceilings, optional qualified zero-cost memory providers, and a 200-case synthetic benchmark.
+- Owner self-chat commands, draft-only voice and attachment instructions, local projects and appointment simulations.
+- Revision-bound local declarative command extensions (read-only SDK; no marketplace or executable plugins).
+- Group-memory controls, queue admission and diagnostics, durable push checkpoint, and bounded voice-session reservations.
 
-- **Autopilot** — drafts, automatic replies, reactions and stickers, with per-chat permissions and human takeover.
-- **Memory** — learns from available chat history, with source-backed memories you can review and approve.
-- **Personalization** — adapts to your writing style and individual conversations.
-- **Groups** — separate permissions and isolated conversation context.
-- **Voice and media** — AI-assisted calls, transcription, images, documents and voice notes.
-- **Calendar** — iCloud availability and permission-based scheduling.
-- **Dashboard** — manage permissions, memories, passkeys, settings and service health.
-- **Developer API** — 95 native MCP tool contracts, scoped REST API and Python, JavaScript and Rust SDKs.
+## Install the candidate
 
-## Stack
-
-Rust · Tokio · SQLite · Google Gemini · Docker Compose
-
-Gemini handles reasoning and generation. Rust controls authorization and message dispatch. No local AI model is required. Each installation uses its own WhatsApp session and credentials.
-
-## Status
-
-**v17.0.0-rc.2** is a release candidate. This is the native Rust source distribution, not a certified stable release or prebuilt server image. Pairing, real-account delivery, voice quality and full historical coverage still require acceptance testing.
-
-## Run your own instance
-
-Use a dedicated Linux host, Docker Compose v2, Python 3.10+ and a DNS name pointing to your host. Review the [self-host installation guide](docs/V17-SELFHOST.md), then run:
+Use a dedicated Linux host, Docker Compose v2, Python 3.10+, your own WhatsApp account, and a DNS hostname.
 
 ```sh
-git clone https://github.com/MN-company/whatsapp-copilot.git
+git clone --branch v18/candidate https://github.com/MN-company/whatsapp-copilot.git
 cd whatsapp-copilot
 python3 scripts/setup_v15.py install --domain bea.example.com
 ```
 
-The installer name is retained for compatibility. It generates independent secrets and a first-login code; outbound automation starts disabled. Optional Gemini processing uses your own API key. Never reuse another instance's credentials or state.
+See [V18 release and setup notes](docs/V18-RELEASE.md). The installer generates independent credentials; automatic outbound writes and call answers start disabled. Never copy another account's data or credentials.
 
-See the [release qualification criteria](docs/V17-RELEASE-CLOSURE.md).
+## Qualification
 
-## Privacy
+The matched native candidate passed the isolated Railway qualification build, including 398 Rust tests, SDK/JavaScript checks and source/dependency scans. This is not a certification of live WhatsApp delivery, complete remote history, provider accuracy, device notification receipt, or actual voice calls. No stable release or public image is claimed.
 
-Self-hosted, with optional external AI processing through Gemini. Automatic replies are opt-in. Full-history learning requires separate authorization and respects memory opt-outs.
+The REST v1 SDK clients retain their independent public alpha.2 package versions and MIT licenses. The native source is distributed for inspection under the existing source policy, not a new open-source license grant. See [LICENSE](LICENSE). Bea is unofficial and not affiliated with Meta; account and compatibility risks apply. External AI processing needs separate authorization.
 
-Bea uses an unofficial WhatsApp linked-device implementation and is not affiliated with Meta. Account and compatibility risks apply. The new native V17 source is published for inspection; no new open-source license grant is asserted. The SDKs retain their existing MIT licenses. See [LICENSE](LICENSE).
-
-[Releases](https://github.com/MN-company/whatsapp-copilot/releases) · [Issues](https://github.com/MN-company/whatsapp-copilot/issues)
+[Release notes](docs/V18-RELEASE.md) · [SDKs](sdk/README.md) · [Security](SECURITY.md)

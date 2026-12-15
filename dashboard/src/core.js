@@ -18,7 +18,7 @@ let selected, state, generation = 0, currentTab="activity", refreshing=false, re
 let policySnapshot=null;
 function notice(text) { $("notice").hidden = !text; $("notice").textContent = text || ""; }
 function clearSession() {
-  generation++;authenticated=false;resetKnowledge();favorites=[];modeDirty=false;
+  generation++;authenticated=false;resetV18Release();resetV18Projects();resetV18Extensions();resetKnowledge();resetV18Contact();resetV18Costs();resetV18Connections();resetV18Benchmark();resetV18Initiatives();favorites=[];modeDirty=false;
   stopEvents();resetApiKeys();editingProposal=null;resetVoice();resetWorkEditor();resetBeaTest();$("bea-test-panel").hidden=true;organizerDirty=false;
   for(const id of ["today-activity","today-review","today-inbox","today-work","today-decisions","today-proposals","today-favorites","today-call-list","today-integrations","today-real-replies","profile-message-list","profile-call-list"])$(id).replaceChildren();
   document.documentElement.classList.remove("privacy-shield-active"); $("lock-app").hidden=true; selected = state = null; policySnapshot=null;$("policy-fields").disabled=true;forgetOldAccess();

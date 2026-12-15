@@ -127,6 +127,13 @@ impl Store {
         crate::bark::init(&mut c)?;
         crate::gemini_decisions::init(&mut c)?;
         crate::provider_budget::init(&mut c)?;
+        crate::cost_ledger::init(&mut c)?;
+        crate::contact_profile::init(&mut c)?;
+        crate::self_context::init(&mut c)?;
+        crate::credentials::init(&mut c)?;
+        crate::calendar::init(&mut c)?;
+        crate::proactive::init(&mut c)?;
+        crate::model_benchmark::init(&mut c)?;
         sql_query("CREATE TABLE IF NOT EXISTS organizer_events(id TEXT PRIMARY KEY,state TEXT NOT NULL,created_ms INTEGER NOT NULL)").execute(&mut c)?;
         sql_query("CREATE TABLE IF NOT EXISTS organizer_reminder_seen(work_id TEXT NOT NULL,remind_at TEXT NOT NULL,PRIMARY KEY(work_id,remind_at))").execute(&mut c)?;
         sql_query("CREATE TABLE IF NOT EXISTS learning_events(chat TEXT NOT NULL,id TEXT NOT NULL,state TEXT NOT NULL,created_ms INTEGER NOT NULL,PRIMARY KEY(chat,id))").execute(&mut c)?;

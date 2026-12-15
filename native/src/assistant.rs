@@ -14,7 +14,7 @@ fn strarg<'a>(a:&'a Value,k:&str,max:usize)->Result<&'a str>{let v=a[k].as_str()
 fn chat(s:&str)->Result<String>{let s=normalize_recipient(s).map_err(|_|anyhow::anyhow!("invalid chat"))?;let j:Jid=s.parse().map_err(|_|anyhow::anyhow!("invalid chat"))?;Ok(j.to_string())}
 fn count(a:&Value,k:&str,default:i64,max:i64)->Result<i64>{let v=a[k].as_i64().unwrap_or(default);ensure!((1..=max).contains(&v),"invalid limit");Ok(v)}
 fn now()->i64{chrono::Utc::now().timestamp_millis()}
-fn hash(v:&Value)->String{format!("{:x}",Sha256::digest(v.to_string().as_bytes()))}
+pub(crate) fn hash(v:&Value)->String{format!("{:x}",Sha256::digest(v.to_string().as_bytes()))}
 #[derive(QueryableByName)]struct Raw{#[diesel(sql_type=Text)]id:String,#[diesel(sql_type=Text)]sender:String,#[diesel(sql_type=Text)]text:String,#[diesel(sql_type=Text)]timestamp:String,#[diesel(sql_type=Integer)]own:i32,#[diesel(sql_type=Text)]media:String}
 fn snapshot(c:&mut SqliteConnection,chat:&str,limit:i32)->Result<Vec<Value>>{
     let rows=sql_query("SELECT m.id,m.sender,m.text,m.timestamp,m.own,COALESCE(x.media_type,'') AS media FROM messages m LEFT JOIN message_meta x ON x.chat=m.chat AND x.id=m.id WHERE m.chat=? ORDER BY (CASE WHEN CAST(m.timestamp AS INTEGER)<100000000000 THEN CAST(m.timestamp AS INTEGER)*1000 ELSE CAST(m.timestamp AS INTEGER) END) DESC,m.own DESC,m.rowid DESC LIMIT ?")
@@ -159,6 +159,7 @@ impl Store{
                 "mode"=>ensure!(matches!(v.as_str(),Some("on_request"|"draft"|"automatic")),"invalid mode"),
                 "scope"=>ensure!(v.as_str().is_some_and(|s|s.len()<=2000),"invalid scope"),
                 "paused"|"allow_freeform"|"confirmed_by_user"|"media_enabled"|"learn_memory"|"learn_persona"|"organize_commitments"|"group_calendar"|"stickers_enabled"=>ensure!(v.is_boolean(),"invalid boolean"),
+                "delegations"=>{crate::permission_engine::normalize(v,crate::autopilot::group_chat(j))?;},
                 "stop_phrases"=>ensure!(crate::stop_signals::valid(v),"invalid stop phrases"),
                 "active_window"=>ensure!(super::policy_window::valid(v),"invalid recurring window"),
                 "expires_at"=>{if !v.is_null(){ensure!(chrono::DateTime::parse_from_rfc3339(v.as_str().context("invalid expiry")?)?.timestamp_millis()>now(),"expired policy");}},
@@ -166,6 +167,17 @@ impl Store{
                 "approved_reactions"=>ensure!(v.as_array().is_some_and(|a|a.len()<=12&&a.iter().all(|x|x.as_str().is_some_and(|s|!s.trim().is_empty()&&s.len()<=32&&!s.chars().any(|c|c.is_ascii_alphanumeric()||c.is_whitespace())))),"invalid reactions"),
                 "approved_replies"=>ensure!(v.as_array().is_some_and(|a|a.len()<=50&&a.iter().all(|x|x.as_str().is_some_and(|s|!s.trim().is_empty()&&s.len()<=1000))),"invalid approved replies"),
                 _=>bail!("unknown policy field")};p[k]=v.clone();}
+            if changes.contains_key("delegations"){
+                if changes.get("confirmed_by_user")==Some(&Value::Bool(true)){p["delegations_confirmed"]=json!(true);}
+                p["delegations"]=crate::permission_engine::normalize(&p["delegations"],crate::autopilot::group_chat(j))?;
+                if crate::permission_engine::expands(&prior["delegations"],&p["delegations"])?{
+                    ensure!(changes.get("confirmed_by_user")==Some(&Value::Bool(true)),"explicit owner delegation required");
+                    if crate::autopilot::group_chat(j){
+                        #[derive(QueryableByName)]struct DelegationMembership{#[diesel(sql_type=BigInt)]n:i64}
+                        ensure!(sql_query("SELECT COUNT(*) AS n FROM group_directory WHERE jid=?").bind::<Text,_>(j).get_result::<DelegationMembership>(c)?.n==1,"group membership not verified");
+                    }else{ensure!(crate::autopilot::private_chat(j),"unsupported delegation chat");}
+                }
+            }
             if media_default()&&changes.get("confirmed_by_user")==Some(&Value::Bool(true))&&crate::autopilot::private_chat(j)&&matches!(p["mode"].as_str(),Some("automatic"|"draft"))&&prior["mode"]=="on_request"&&!changes.contains_key("media_enabled"){p["media_enabled"]=json!(true);}
             if p["stickers_enabled"]==true&&prior["stickers_enabled"]!=true{ensure!(changes.get("confirmed_by_user")==Some(&Value::Bool(true))&&crate::autopilot::private_chat(j),"explicit sticker consent required");}
             if p["approved_sticker_ids"]!=prior["approved_sticker_ids"]&&p["approved_sticker_ids"].as_array().is_some_and(|a|!a.is_empty()){ensure!(changes.get("confirmed_by_user")==Some(&Value::Bool(true))&&crate::autopilot::private_chat(j),"explicit sticker consent required");}
@@ -187,7 +199,10 @@ impl Store{
                 }else{ensure!(crate::autopilot::private_chat(j),"unsupported automatic chat");}
                 ensure!(p["scope"].as_str().is_some_and(|s|!s.trim().is_empty()),"scope required");
             }
-            if changes.get("confirmed_by_user")==Some(&Value::Bool(true)){p["legacy_review_required"]=json!(false);}
+            let delegation_only=changes.contains_key("delegations")&&changes.keys().all(|k|k=="delegations"||k=="confirmed_by_user");
+            if delegation_only{p["confirmed_by_user"]=prior["confirmed_by_user"].clone();}
+            if delegation_only&&prior["legacy_review_required"]==true{p["legacy_review_required"]=json!(true);}
+            if !delegation_only&&changes.get("confirmed_by_user")==Some(&Value::Bool(true)){p["legacy_review_required"]=json!(false);}
             if p==prior{return Ok(p)}
             let t=now();
             // The learning grant must not reset when unrelated reply, sticker,
@@ -198,7 +213,7 @@ impl Store{
                 };
                 if let Some(baseline)=baseline{p["memory_consent_since_ms"]=json!(baseline);}
             }else if prior["learn_memory"]==true{p["memory_consent_since_ms"]=Value::Null;}
-            p["activated_ms"]=json!(t);
+            if !delegation_only{p["activated_ms"]=json!(t);}
             sql_query("INSERT INTO conversation_policies(chat,payload) VALUES(?,?) ON CONFLICT(chat) DO UPDATE SET payload=excluded.payload").bind::<Text,_>(j).bind::<Text,_>(p.to_string()).execute(c)?;
             audit(c,"conversation_policy",j,"updated")?;
             Ok(p)
@@ -262,6 +277,7 @@ impl Store{
 pub(crate) struct AutoReplyGuard{pub policy:Value,pub memory:Vec<Value>,pub job:crate::autopilot::Job}
 pub(crate) async fn reply(s:Arc<App>,j:String,target:String,fp:String,text:String,id:String,guard:Option<AutoReplyGuard>)->Result<Value>{
     ensure!(valid_id(&id)&&!text.trim().is_empty()&&text.len()<=5000,"invalid send");
+    if crate::organizer::owner_chat(&s.client,&j){ensure!(!crate::command_engine::accepts(&text)&&crate::command_engine::custom_candidate(&text).is_none(),"agent self command blocked");s.store.mark_self_generated(&text)?;}
     allow_write(&s).map_err(|_|anyhow::anyhow!("writes paused"))?;
     let operation_fp=crate::store::fingerprint("reply",&json!({"chat":j,"target":target,"context":fp,"text":text}));
     if let Some(v)=s.store.replay(&id,&operation_fp)?{return Ok(v);}
@@ -310,6 +326,7 @@ pub(crate) async fn auto_reply_parts(s:Arc<App>,g:&AutoReplyGuard,fp:&str,id:&st
     ensure!(!parts.is_empty()&&parts.len()<=3,"invalid parts");
     ensure!(!crate::autopilot::group_chat(&g.job.chat)||parts.len()==1,"group text only");
     let j=&g.job.chat;let target=&g.job.id;
+    if crate::organizer::owner_chat(&s.client,j){ensure!(parts.iter().all(|t|!crate::command_engine::accepts(t)&&crate::command_engine::custom_candidate(t).is_none()),"agent self command blocked");for text in parts{s.store.mark_self_generated(text)?;}}
     let first=reply(s.clone(),j.clone(),target.clone(),fp.into(),parts[0].clone(),id.into(),Some(AutoReplyGuard{policy:g.policy.clone(),memory:g.memory.clone(),job:g.job.clone()})).await?;
     if first["state"]!="accepted"{return Ok(first)}
     let mut sent=vec![parts[0].clone()];
@@ -378,7 +395,7 @@ async fn gemini(s:Arc<App>,a:Value)->Result<Value>{
     ensure!(instruction.len()<=2000,"instruction too long");
     let model=super::provider_http::text_model(&s.store)?;
     ensure!(!model.is_empty()&&model.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'.'),"invalid model");
-    let key=std::env::var("GEMINI_API_KEY").context("Gemini not configured")?;
+    let key=crate::credentials::var("GEMINI_API_KEY").context("Gemini not configured")?;
     let prefs=s.store.dash_setting(&format!("prefs:{j}"))?;
     let style=s.store.dash_setting(&format!("style:{j}"))?;
     let learned=super::learning::approved_style(&s.store,j)?;
@@ -555,3 +572,5 @@ fn row(s:&Store,id:&str,ts:&str){s.ingest(Message{chat:"1@s.whatsapp.net".into()
   assert!(!st.context_matches(chat,&ctx["context_fingerprint"]).unwrap());assert!(st.conversation(chat,60).unwrap()["reply_to"].is_null());
  }
 }
+
+#[cfg(test)]mod v18_delegation_tests{use super::*;#[test]fn persisted_grants_use_existing_revision_and_explicit_consent(){let s=Store::open(std::path::Path::new(":memory:")).unwrap();let j="123@lid";let p=s.policy(j).unwrap();let rev=hash(&p);assert!(s.change_policy_checked(j,&json!({"delegations":{"follow_up":true}}),Some(&rev)).is_err());let p=s.change_policy_checked(j,&json!({"delegations":{"follow_up":true},"confirmed_by_user":true}),Some(&rev)).unwrap();assert_eq!(p["delegations"]["follow_up"],true);assert_eq!(p["confirmed_by_user"],false);assert_eq!(p["delegations_confirmed"],true);assert!(crate::permission_engine::allowed(&p,crate::permission_engine::Capability::FollowUp,0,false,false));assert!(s.change_policy_checked(j,&json!({"delegations":{"follow_up":false}}),Some(&rev)).is_err());assert_eq!(s.change_policy_checked(j,&json!({"delegations":{"follow_up":false}}),Some(&hash(&p))).unwrap()["delegations"]["follow_up"],false);}}

@@ -76,7 +76,7 @@ impl Store{
         ensure!(valid_chat(chat),"invalid history chat");
         #[derive(QueryableByName)]struct Anchor{#[diesel(sql_type=Text)]id:String,#[diesel(sql_type=BigInt)]ms:i64,#[diesel(sql_type=diesel::sql_types::Integer)]own:i32}
         let mut c=self.read()?;
-        let rows=sql_query("SELECT id,CAST(timestamp AS INTEGER) AS ms,own FROM messages WHERE chat=? ORDER BY ms ASC,id ASC LIMIT 1").bind::<Text,_>(chat).load::<Anchor>(&mut *c)?;
+        let rows=sql_query("SELECT id,(CASE WHEN CAST(timestamp AS INTEGER)<100000000000 THEN CAST(timestamp AS INTEGER)*1000 ELSE CAST(timestamp AS INTEGER) END) AS ms,own FROM messages WHERE chat=? AND CAST(timestamp AS INTEGER)>0 ORDER BY ms ASC,id ASC LIMIT 1").bind::<Text,_>(chat).load::<Anchor>(&mut *c)?;
         Ok(if let Some(r)=rows.first(){json!({"chat_jid":chat,"oldest_msg_id":r.id,"oldest_msg_timestamp":r.ms,"oldest_msg_from_me":r.own!=0,"can_request":r.ms>0,"history_complete":false})}else{json!({"chat_jid":chat,"can_request":false,"reason":"no_local_anchor","history_complete":false})})
     }
     pub fn history_status(&self)->Result<Value>{
@@ -128,3 +128,14 @@ pub async fn run(store:Arc<Store>,errors:Arc<AtomicU64>,mut rx:tokio::sync::mpsc
 }
 
 #[cfg(test)]mod anchor_tests{use super::*;#[test]fn only_exact_oldest_anchor_and_no_fake_history(){let st=Store::open(std::path::Path::new(":memory:")).unwrap();for (chat,id,ms) in [("123@g.us","b",1796030001000i64),("123@g.us","a",1796030000000),("456@g.us","other",1796029999000)]{st.ingest_meta(Message{chat:chat.into(),id:id.into(),sender:"1@lid".into(),timestamp:ms.to_string(),own:0,text:"fixture".into()},"","","").unwrap();}let a=st.history_anchor("123@g.us").unwrap();assert_eq!(a["oldest_msg_id"],"a");assert_eq!(a["oldest_msg_timestamp"],1796030000000i64);assert_eq!(st.history_anchor("999@g.us").unwrap()["can_request"],false);}}
+
+#[cfg(test)]mod v17_history_mixed_epoch_tests{
+ use super::*;
+ #[test]fn history_requests_use_the_exact_oldest_normalized_anchor(){
+  let st=Store::open(std::path::Path::new(":memory:")).unwrap();
+  for (chat,id,ts,own) in [("123@g.us","newer_seconds","1700000001",0),("123@g.us","older_ms","1700000000000",1),("123@g.us","invalid","0",0),("456@g.us","older_seconds","1699999999",0),("456@g.us","later_ms","1700000000000",1)]{st.ingest_meta(Message{chat:chat.into(),id:id.into(),sender:"1@lid".into(),timestamp:ts.into(),own,text:"fixture".into()},"","","").unwrap();}
+  let a=st.history_anchor("123@g.us").unwrap();assert_eq!(a["oldest_msg_id"],"older_ms");assert_eq!(a["oldest_msg_timestamp"],1700000000000i64);assert_eq!(a["oldest_msg_from_me"],true);
+  let b=st.history_anchor("456@g.us").unwrap();assert_eq!(b["oldest_msg_id"],"older_seconds");assert_eq!(b["oldest_msg_timestamp"],1699999999000i64);assert_eq!(b["oldest_msg_from_me"],false);
+  assert_eq!(st.history_anchor("789@g.us").unwrap()["can_request"],false);
+ }
+}

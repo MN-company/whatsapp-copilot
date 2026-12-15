@@ -55,9 +55,8 @@ function guardianSummary(g){
   return mode+" · "+details.join(" · ");
 }
 function adaptiveSummary(s,f){
-  if(!s||s.mode!=="shadow")return "Valutazione decisionale non attiva";
-  if(!f||f.state!=="evaluated")return "Modalità osservazione · valutazione in attesa";
-  return "Modalità osservazione · "+(f.observed_owner_followups||0)+" risposte manuali da valutare · nessuna modifica automatica delle regole";
+  if(!f||f.state!=="evaluated")return "Valutazione decisionale in attesa";
+  return (f.samples||0)+" esiti valutati · "+(f.accuracy==null?"accuratezza non misurata":(100*f.accuracy).toFixed(1)+"% accuracy")+" · nessuna modifica automatica delle regole";
 }
 const decisionFeedbackLabels={correct:"Corretta",should_reply:"Doveva rispondere",should_skip:"Doveva tacere",should_review:"Doveva chiedermi"};
 function decisionFeedbackRow(r){
@@ -71,6 +70,22 @@ function decisionFeedbackRow(r){
   }
   return el;
 }
+async function loadBlindReview(){
+  const epoch=generation;const root=$("blind-review");root.replaceChildren(node("p","Caricamento…","muted"));
+  const [result,metrics]=await Promise.all([call("blind_review_next"),call("blind_review_metrics")]);
+  if(!authenticated||epoch!==generation)return;
+  root.replaceChildren(node("p",`${metrics.labeled_total||0} valutazioni · ${metrics.samples||0} decisioni storiche confrontabili`,"muted"));
+  const bm=metrics.current_engine_sandbox;if(bm)root.append(node("p",`Motore attuale: ${bm.samples||0} casi · accuracy ${bm.accuracy==null?"—":(bm.accuracy*100).toFixed(1)+"%"} · F1 ${bm.macro_f1==null?"—":bm.macro_f1.toFixed(3)}`,"muted"));
+  const c=result.case;if(!c){root.append(node("p","Nessun caso disponibile."));return}
+  for(const t of c.context||[])root.append(node("p",(t.role==="contact"?"Contatto: ":"Messaggio precedente: ")+t.text,"muted"));
+  root.append(node("h3","Messaggio da valutare"),node("p",state?.contacts?.find(x=>x.jid===c.jid)?.name||"Conversazione privata","muted"),node("p",c.incoming));
+  const answer=node("textarea");answer.maxLength=4000;answer.rows=3;answer.placeholder="Come avresti voluto che rispondesse? (facoltativo)";answer.setAttribute("aria-label","Risposta desiderata");root.append(answer);
+  const buttons=node("div",null,"actions");root.append(buttons);
+  const save=async label=>{const r=await call("blind_review_save",{jid:c.jid,mid:c.mid,revision:c.revision,label,expected_reply:label==="reply"?answer.value.trim():""});if(!authenticated||epoch!==generation)return;root.replaceChildren(node("p","Valutazione salvata. Nessun messaggio inviato."),node("p","Esito osservato: "+labelBlindState(r.observed_state),"muted"));if(r.following_manual_candidate)root.append(node("p","Messaggio manuale successivo: "+r.following_manual_candidate));const compared=node("div");root.append(action("Misura Bea con Gemini",async()=>{const v=await call("blind_review_evaluate",{jid:c.jid,mid:c.mid,revision:c.revision,confirmed:true},60000);if(!authenticated||epoch!==generation||!compared.isConnected)return;compared.replaceChildren(node("p","Decisione del motore attuale: "+labelBlindState(v.observed_state)),node("p",v.reply||"Nessuna risposta testuale."));}),compared,action("Prossimo caso",loadBlindReview));};
+  buttons.append(action("Doveva rispondere",()=>save("reply")),action("Doveva tacere",()=>save("skip")),action("Doveva chiedermi",()=>save("review")));
+}
+function labelBlindState(v){return ({accepted:"risposta accettata",draft_ready:"bozza",skipped:"nessuna risposta",needs_owner:"intervento umano",not_evaluated:"non valutato da Bea"})[v]||"non disponibile"}
+$("blind-review-next").onclick=()=>loadBlindReview().catch(e=>notice(e.message));
 let todayBusy=false;
 const todayVisible=()=>!$("today-page").hidden||(!$("settings-page").hidden&&["mode","organizer","links"].some(n=>!$("setting-"+n).hidden));
 async function refreshToday(){
@@ -187,7 +202,8 @@ async function showSettingsArea(area){
     $("settings-"+name+"-open").classList.toggle("active",active);
     $("settings-"+name+"-open").setAttribute("aria-pressed",String(active));
   }
-  if(next!=="links")clearQr();
+  if(next!=="links"){clearQr();cancelV18Credential();}
+  if(next==="links")await loadV18Connections();
   if(next==="ai")await loadModelSettings();
   if(["mode","organizer","links"].includes(next))await refreshToday();
   if(next==="security")await loadAccountSettings();
@@ -205,3 +221,55 @@ $("bea-test-reset").onclick=resetBeaTest;
 function calendarTrace(v){if(!v)return "";return v.verified===true?(v.lesson?"iCloud verificato · lezione":v.school_commitment?"iCloud verificato · scuola":v.busy?"iCloud verificato · impegni":"iCloud verificato · nessun evento rilevato"):"iCloud: lettura incompleta o non disponibile";}
 $("bea-calendar-check").onclick=()=>manage($("bea-calendar-check"),async()=>{const epoch=generation,local=testGeneration;const v=await call("calendar_today",{},45000);if(epoch!==generation||local!==testGeneration)return;const root=$("bea-calendar-result");root.replaceChildren(node("p",calendarTrace(v)));for(const c of v.calendars||[])root.append(node("p",(c.name||"Calendario")+": "+(c.verified?c.event_resources+" risorse evento":"lettura non riuscita")));});
 submit("bea-test-form",async()=>{if(testBusy)return;const text=$("bea-test-input").value.trim();if(!text)return;testBusy=true;const epoch=generation,local=testGeneration;testTurns.push({role:"contact",text});testBubble("contact",text);$("bea-test-input").value="";try{const d=await call("simulate_bea",{turns:testTurns.slice(-20)},70000);if(epoch!==generation||local!==testGeneration)return;if(d.decision==="reply"&&d.reply){const parts=Array.isArray(d.messages)&&d.messages.length?d.messages:[d.reply];for(const part of parts){testTurns.push({role:"bea",text:part});testBubble("bea",part);}}else testBubble("bea",d.decision==="react"?"Reazione: "+d.reply:d.decision==="sticker"?"Sticker: "+d.reply:d.decision==="skip"?"Nessuna risposta":d.decision==="needs_owner"?"Bea non ha risposto automaticamente":"Azione non eseguita");$("bea-test-messages").append(node("p",[d.model||"Regola locale",decisionReason(d.reason),calendarTrace(d.calendar),"Simulazione · nessun invio"].filter(Boolean).join(" · "),"test-trace"));}catch(e){if(epoch===generation&&local===testGeneration)testBubble("bea","Test non riuscito: "+e.message);}finally{if(local===testGeneration)testBusy=false;}});
+
+let v18InitiativeEpoch=0;
+function resetV18Initiatives(){v18InitiativeEpoch++;$("v18-initiative-list").replaceChildren();}
+async function loadV18Initiatives(){const epoch=generation,local=++v18InitiativeEpoch;const v=await call("v18_initiatives",{limit:30});if(!authenticated||epoch!==generation||local!==v18InitiativeEpoch)return;const root=$("v18-initiative-list");root.replaceChildren();for(const x of v.candidates||[]){const controls=node("div",null,"actions");controls.append(action("Scarta",async()=>{await call("v18_initiative_dismiss",{confirmed:true,work_id:x.work_id,source_revision:x.source_revision});await loadV18Initiatives();}));root.append(row(x.title||"Sollecito",new Date(x.due_at).toLocaleString("it-IT")+" · "+(x.follow_up_permission_current?"Delega presente":"Delega assente o sospesa")+" · nessun invio",controls));}if(!v.candidates?.length)root.append(node("p","Nessun sollecito rilevato.","muted"));}
+$("v18-initiative-refresh").onclick=()=>manage($("v18-initiative-refresh"),loadV18Initiatives);
+$("v18-initiative-panel").addEventListener("toggle",()=>{if($("v18-initiative-panel").open&&authenticated)manage(null,loadV18Initiatives);});
+
+let v18Project=null,v18ProjectEpoch=0;
+function resetV18Projects(){
+ v18ProjectEpoch++;v18Project=null;$("v18-project-form").reset();$("v18-project-list").replaceChildren();$("v18-project-detail").replaceChildren();$("v18-projects-panel").open=false;
+ $("v18-slots-result").replaceChildren();$("v18-slots-form").reset();$("v18-slots-inputs").replaceChildren();$("v18-sim-slots").open=false;addV18Slot();
+}
+async function loadV18Projects(){
+ const epoch=generation,local=++v18ProjectEpoch;const v=await call("v18_projects");
+ if(!authenticated||epoch!==generation||local!==v18ProjectEpoch)return;
+ const root=$("v18-project-list");root.replaceChildren(...(v.projects||[]).map(p=>action(p.data.name,()=>loadV18Project(p.record_id))));
+ if(!v.projects?.length)root.append(node("p","Nessun progetto registrato.","muted"));
+}
+async function loadV18Project(id){
+ const epoch=generation,local=++v18ProjectEpoch;const v=await call("v18_project_detail",{project_id:id});
+ if(!authenticated||epoch!==generation||local!==v18ProjectEpoch)return;
+ v18Project=v.project;$("v18-project-name").value=v.project.data.name;$("v18-project-chats").value=(v.project.data.chat_jids||[]).join("\n");$("v18-project-confirm").checked=false;
+ const root=$("v18-project-detail"),c=v.coordination;root.replaceChildren(node("h3",v.project.data.name),node("p","Impegni collegati · nessuna condivisione automatica","muted"));
+ for(const w of c.linked_work||[])root.append(row(w.title||"Impegno",[(w.chat_jid||"Locale"),w.state,w.overdue?"Scaduto":""].filter(Boolean).join(" · "),action("Scollega",async()=>{if(v18Project?.record_id!==id)throw Error("Progetto cambiato.");await call("v18_project_work_link",{confirmed:true,work_id:w.record_id,project_id:null,expected_updated_ms:w.updated_ms,expected_data:w.data});await loadV18Project(id);})));
+ if(!c.linked_work?.length)root.append(node("p","Nessun impegno collegato.","muted"));
+ root.append(node("h3","Collega un impegno"));
+ for(const w of c.link_candidates||[])root.append(row(w.data.title,w.chat_jid||"Locale",action("Collega",async()=>{if(v18Project?.record_id!==id)throw Error("Progetto cambiato.");await call("v18_project_work_link",{confirmed:true,work_id:w.record_id,project_id:id,expected_updated_ms:w.updated_ms,expected_data:w.data});await loadV18Project(id);})));
+}
+$("v18-projects-refresh").onclick=()=>manage($("v18-projects-refresh"),loadV18Projects);
+$("v18-project-reset").onclick=()=>{v18ProjectEpoch++;v18Project=null;$("v18-project-form").reset();$("v18-project-detail").replaceChildren();};
+$("v18-projects-panel").addEventListener("toggle",()=>{if(authenticated&&$("v18-projects-panel").open)loadV18Projects().catch(e=>notice(e.message));});
+submit("v18-project-form",async()=>{const p=v18Project,args={confirmed:$("v18-project-confirm").checked,name:$("v18-project-name").value.trim(),chat_jids:$("v18-project-chats").value.split(/\s+/).filter(Boolean)};if(p)Object.assign(args,{record_id:p.record_id,expected_updated_ms:p.updated_ms,expected_data:p.data});const r=await call("v18_project_save",args);await loadV18Projects();await loadV18Project(r.record_id);notice("Progetto salvato.");});
+function addV18Slot(){
+ const root=$("v18-slots-inputs");if(root.children.length>=4)return;
+ const block=node("div",null,"voice-fields"),a=node("input"),b=node("input");a.type=b.type="datetime-local";a.required=b.required=true;a.setAttribute("aria-label","Inizio appuntamento");b.setAttribute("aria-label","Fine appuntamento");
+ const first=node("label","Inizio"),second=node("label","Fine");first.append(a);second.append(b);block.append(first,second,action("Rimuovi",()=>{if(root.children.length>1)block.remove();}));root.append(block);
+}
+$("v18-slot-add").onclick=addV18Slot;addV18Slot();
+submit("v18-slots-form",async()=>{const slots=Array.from($("v18-slots-inputs").children).map(block=>{const [a,b]=block.querySelectorAll("input");if(!a.value||!b.value||new Date(a.value)>=new Date(b.value))throw Error("Intervallo non valido.");return {start:new Date(a.value).toISOString(),end:new Date(b.value).toISOString()};});const epoch=generation;const v=await call("v18_calendar_simulate",{confirmed:true,slots,check_live:$("v18-slots-live").checked},60000);if(!authenticated||epoch!==generation)return;$("v18-slots-result").replaceChildren(...v.slots.map(x=>row(new Date(x.start).toLocaleString("it-IT"),x.overlaps.length?"Conflitto con altro intervallo simulato":x.possible===true?"Libero nei calendari verificati":x.possible===false?"Occupato":"Disponibilità non verificata")));});
+
+let v18Extensions=null,v18ExtensionEpoch=0;
+function resetV18Extensions(){v18ExtensionEpoch++;v18Extensions=null;$("v18-extension-form").reset();$("v18-extensions-list").replaceChildren();$("v18-extension-save").disabled=true;$("v18-extensions-panel").open=false;}
+async function loadV18Extensions(){
+ const epoch=generation,local=++v18ExtensionEpoch;const v=await call("v18_extensions_status");
+ if(!authenticated||epoch!==generation||local!==v18ExtensionEpoch)return;
+ v18Extensions=v;$("v18-extension-save").disabled=false;
+ const root=$("v18-extensions-list");root.replaceChildren(...v.extensions.map(x=>row(x.name,x.description+" · "+x.operation,action("Rimuovi",async()=>{if(v18Extensions!==v)throw Error("Ricarica il registro.");if(!window.confirm("Rimuovere "+x.name+"?"))return;await call("v18_extensions_save",{confirmed:true,expected_revision:v.revision,extensions:v.extensions.filter(r=>r.name!==x.name)});await loadV18Extensions();}))));
+ if(!v.extensions.length)root.append(node("p","Nessun comando locale.","muted"));
+}
+$("v18-extensions-refresh").onclick=()=>manage($("v18-extensions-refresh"),loadV18Extensions);
+$("v18-extensions-panel").addEventListener("toggle",()=>{if(authenticated&&$("v18-extensions-panel").open)loadV18Extensions().catch(e=>notice(e.message));});
+submit("v18-extension-form",async()=>{const v=v18Extensions;if(!v||!$("v18-extension-confirm").checked)throw Error("Conferma il comando.");const name=$("v18-extension-name").value.trim();const extension={name,description:$("v18-extension-description").value.trim(),operation:$("v18-extension-op").value,fixed_argument:$("v18-extension-arg").value.trim()};await call("v18_extensions_save",{confirmed:true,expected_revision:v.revision,extensions:[...v.extensions,extension]});$("v18-extension-form").reset();await loadV18Extensions();notice("Comando locale registrato.");});

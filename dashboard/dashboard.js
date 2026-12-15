@@ -18,7 +18,7 @@ let selected, state, generation = 0, currentTab="activity", refreshing=false, re
 let policySnapshot=null;
 function notice(text) { $("notice").hidden = !text; $("notice").textContent = text || ""; }
 function clearSession() {
-  generation++;authenticated=false;resetKnowledge();favorites=[];modeDirty=false;
+  generation++;authenticated=false;resetV18Release();resetV18Projects();resetV18Extensions();resetKnowledge();resetV18Contact();resetV18Costs();resetV18Connections();resetV18Benchmark();resetV18Initiatives();favorites=[];modeDirty=false;
   stopEvents();resetApiKeys();editingProposal=null;resetVoice();resetWorkEditor();resetBeaTest();$("bea-test-panel").hidden=true;organizerDirty=false;
   for(const id of ["today-activity","today-review","today-inbox","today-work","today-decisions","today-proposals","today-favorites","today-call-list","today-integrations","today-real-replies","profile-message-list","profile-call-list"])$(id).replaceChildren();
   document.documentElement.classList.remove("privacy-shield-active"); $("lock-app").hidden=true; selected = state = null; policySnapshot=null;$("policy-fields").disabled=true;forgetOldAccess();
@@ -111,7 +111,7 @@ function pushKeyBytes(s){
 }
 async function pushRegistration(){
   if(!("serviceWorker" in navigator)||!("PushManager" in window)||!("Notification" in window))throw new Error("Su iPhone aggiungi Copilot alla schermata Home, poi aprilo da lì.");
-  return navigator.serviceWorker.ready;
+  return Promise.race([navigator.serviceWorker.ready,new Promise((_,reject)=>setTimeout(()=>reject(new Error("Service worker non pronto: riapri Copilot dalla schermata Home e riprova.")),8000))]);
 }
 $("push-on").onclick=()=>manage($("push-on"),async()=>{
   if(!("Notification" in window)||!("PushManager" in window))throw new Error("Apri Copilot dalla schermata Home del dispositivo.");
@@ -135,6 +135,7 @@ $("push-off").onclick=()=>manage($("push-off"),async()=>{
 $("push-test").onclick=()=>manage($("push-test"),async()=>{
   const reg=await pushRegistration(),sub=await reg.pushManager.getSubscription();
   if(!sub)throw new Error("Attiva prima le notifiche.");
+  const device=await call("push_device_status",{endpoint:sub.endpoint});if(!device.registered)throw new Error("Dispositivo non registrato: premi Attiva notifiche e riprova.");
   const result=await call("push_test",{endpoint:sub.endpoint});
   notice(result.status==="accepted_by_provider"?"Notifica accettata dal servizio push; verifica la ricezione sul dispositivo.":"Test non confermato: "+result.status);
 });
@@ -240,9 +241,10 @@ async function choose(c) {
   if(state)showStatus(state);
   $("scope").value=c.scope || "";
   $("message-mode").value=c.mode||"on_request";
-  $("message-window").checked=false;$("person-profile").hidden=true;$("person-alias").value="";
+  $("message-window").checked=false;$("person-profile").hidden=true;$("person-alias").value="";resetV18Contact();
   loadPolicy(c).catch(e=>{if(selected===c)$("policy-status").textContent=e.message;});
-  if(/^[0-9]+@(lid|s\.whatsapp\.net)$/.test(c.jid))loadPerson(c).catch(()=>{});
+  loadV18Delegations(c).catch(e=>{if(selected===c)$("v18-delegation-status").textContent=e.message;});
+  if(/^[0-9]+@(lid|s\.whatsapp\.net)$/.test(c.jid)){loadPerson(c).catch(()=>{});loadV18Contact(c).catch(e=>{if(selected===c)$("v18-card-status").textContent=e.message;});}
   $("media").checked=!!c.media;
   $("example").value="";
   $("history-results").replaceChildren();
@@ -380,6 +382,62 @@ $("backup").onclick=()=>manage($("backup"),async()=>{const r=await call("backup"
 
 
 $("chat-back").onclick=()=>{$("chat-workspace").classList.remove("chat-open");selected=null;policySnapshot=null;$("details").hidden=true;$("empty-chat").hidden=false;window.scrollTo?.(0,0);if(state)showStatus(state);};
+
+let v18ContactSnapshot=null,v18ContactRequest=0;
+function resetV18Contact(){v18ContactRequest++;resetV18Delegations();v18ContactSnapshot=null;$("v18-contact-card").hidden=true;$("v18-card-content").replaceChildren();$("v18-card-status").textContent="";$("v18-instructions").value="";$("v18-priority").value="0";}
+async function loadV18Contact(c){
+ const request=++v18ContactRequest,version=generation;
+ const p=await call("v18_contact_card",{jid:c.jid});
+ if(selected!==c||generation!==version||request!==v18ContactRequest)return;
+ v18ContactSnapshot={jid:c.jid,revision:p.settings.revision};
+ $("v18-contact-card").hidden=false;$("v18-priority").value=String(p.settings.priority);$("v18-instructions").value=p.settings.instructions||"";
+ $("v18-card-status").textContent="Solo owner · storico locale, potenzialmente incompleto. Istruzioni salvate, non ancora operative.";
+ const root=$("v18-card-content");root.replaceChildren();
+ const section=(title,items,render)=>{const box=node("section");box.append(node("h4",title));for(const v of (items||[]))box.append(render(v));if(!(items||[]).length)box.append(node("p","Nessun dato locale.","muted"));root.append(box);};
+ const memory=r=>row(r.data?.text||"Memoria",r.data?.status==="retracted"?"Ritirata":r.data?.confirmed_by_user?"Confermata":"Da verificare");
+ section("Relazione",p.relationship,memory);section("Preferenze",p.preferences,memory);section("Memorie",p.memories,memory);
+ section("Progetti",p.projects,r=>row(r.name||"Progetto","Collegato alla chat"));
+ section("Impegni",p.commitments,r=>row(r.data?.title||"Impegno",r.data?.state||""));
+ section("Follow-up",p.follow_up,r=>row(r.data?.title||"Attività",r.data?.state||""));
+ section("Documenti scambiati",p.documents,r=>row(r.filename||"Documento","ID "+r.message_id));
+ section("Attività di Bea",p.activity?.events,r=>row(r.state||"Decisione",r.reason||""));
+}
+submit("v18-contact-form",async()=>{const c=selected,p=v18ContactSnapshot;if(!c||!p||p.jid!==c.jid)throw Error("Ricarica la scheda.");await call("v18_contact_save",{jid:c.jid,confirmed:true,priority:Number($("v18-priority").value),instructions:$("v18-instructions").value,expected_revision:p.revision});if(selected===c)await loadV18Contact(c);notice("Scheda salvata.");});
+
+const V18_GRANTS=["spontaneous","follow_up","calendar_create","calendar_update","document_share"];
+let v18DelegationSnapshot=null,v18DelegationRequest=0;
+function resetV18Delegations(){$("v18-replay-cases").replaceChildren();$("v18-replay-confirm").checked=false;v18DelegationRequest++;v18DelegationSnapshot=null;$("v18-permission-result").textContent="";$("v18-delegation-fields").disabled=true;$("v18-delegation-confirm").checked=false;$("v18-delegation-status").textContent="Carica i permessi.";for(const k of V18_GRANTS)$("v18-grant-"+k).checked=false;$("v18-group-mode").value="contextual";$("v18-group-mode-wrap").hidden=true;}
+async function loadV18Delegations(c){
+ const req=++v18DelegationRequest,epoch=generation;const p=await call("v18_permissions",{jid:c.jid});
+ if(selected!==c||req!==v18DelegationRequest||generation!==epoch)return;
+ v18DelegationSnapshot={jid:c.jid,revision:p.revision};
+ for(const k of V18_GRANTS)$("v18-grant-"+k).checked=p.delegations?.[k]===true;
+ $("v18-group-mode-wrap").hidden=!c.jid.endsWith("@g.us");$("v18-group-mode").value=p.delegations?.group_mode||"contextual";
+ $("v18-delegation-confirm").checked=false;$("v18-delegation-fields").disabled=false;
+ $("v18-delegation-status").textContent="Deleghe persistenti · esecuzione autonoma non ancora abilitata. Nuovi impegni, posizione e informazioni private richiedono approvazione separata.";
+}
+submit("v18-delegation-form",async()=>{const c=selected,p=v18DelegationSnapshot;if(!c||!p||p.jid!==c.jid)throw Error("Ricarica le deleghe.");if(!$("v18-delegation-confirm").checked)throw Error("Conferma le deleghe.");const delegations=Object.fromEntries(V18_GRANTS.map(k=>[k,$("v18-grant-"+k).checked]));delegations.group_mode=c.jid.endsWith("@g.us")?$("v18-group-mode").value:"contextual";await call("v18_permissions_save",{jid:c.jid,expected_revision:p.revision,confirmed:true,delegations});if(selected===c){await loadV18Delegations(c);await loadPolicy(c);}notice("Deleghe salvate.");});
+
+$("v18-permission-preview").addEventListener("click",async()=>{const c=selected,p=v18DelegationSnapshot,epoch=generation;if(!c||!p||p.jid!==c.jid)return;const delegations=Object.fromEntries(V18_GRANTS.map(k=>[k,$("v18-grant-"+k).checked]));delegations.group_mode=c.jid.endsWith("@g.us")?$("v18-group-mode").value:"contextual";const result=$("v18-permission-result");result.textContent="Simulazione in corso…";try{const v=await call("v18_permissions_preview",{jid:c.jid,expected_revision:p.revision,delegations});if(selected!==c||generation!==epoch||v18DelegationSnapshot!==p)return;const enabled=v.actions.filter(a=>a.proposed).map(a=>a.capability);result.textContent="Simulazione: "+(enabled.join(", ")||"nessuna capacità disponibile")+". Nessuna azione eseguita; i permessi non sono stati salvati.";}catch(e){if(selected===c&&generation===epoch)result.textContent=e.message;}});
+
+$("v18-replay-load").onclick=()=>manage($("v18-replay-load"),async()=>{
+ const c=selected,p=v18DelegationSnapshot,epoch=generation;if(!c||!p||p.jid!==c.jid||c.jid.endsWith("@g.us"))throw Error("Seleziona una chat privata.");
+ const data=await call("v18_replay_cases",{jid:c.jid,limit:8});
+ if(selected!==c||generation!==epoch||v18DelegationSnapshot!==p)return;
+ const root=$("v18-replay-cases");root.replaceChildren();
+ for(const x of data.cases||[]){
+  const result=node("p","","muted");const card=row(x.incoming,new Date(x.at_ms).toLocaleString("it-IT"));
+  card.append(action("Simula",async()=>{
+   if(! $("v18-replay-confirm").checked||selected!==c||v18DelegationSnapshot!==p)throw Error("Conferma la simulazione della chat selezionata.");
+   const delegations=Object.fromEntries(V18_GRANTS.map(k=>[k,$("v18-grant-"+k).checked]));delegations.group_mode="contextual";
+   const v=await call("v18_replay_evaluate",{confirmed:true,jid:c.jid,mid:x.mid,revision:x.revision,expected_revision:p.revision,delegations},45000);
+   if(selected!==c||generation!==epoch||v18DelegationSnapshot!==p)return;
+   const grants=v.proposed_capabilities.filter(a=>a.proposed).map(a=>a.capability).join(", ");
+   result.textContent=(v.hypothetical_reply||"Decisione: "+v.decision)+" · Deleghe disponibili: "+(grants||"nessuna")+" · Nessuna azione eseguita.";
+  }),result);root.append(card);
+ }
+ if(!data.cases?.length)root.append(node("p","Nessun caso testuale idoneo.","muted"));
+});
 let voiceSettings=null, voiceView="calls", voiceBusy=false, voiceLoading=false, pairLoading=false, qrUrl=null, voicePending=null, voiceChosen=null;
 let routing=null,routeChosen=null,incomingBusy=false,incomingSignature="",lastPairRefresh=0,liveSelected=null,liveDismissed=null,liveBusy=false,liveSignature="",liveHistorySignature="";
 const voiceLabels={offer_sent:"Offerta inviata",accepted:"Accettata · connessione",media_ready:"Audio collegato",duration_limit:"Limite raggiunto",queued:"In coda",initializing:"Connessione",dialing:"Chiamata in avvio",ringing:"Squilla",connected:"In corso",completed:"Completata",ended:"Terminata",failed:"Errore",no_answer:"Nessuna risposta",rejected:"Rifiutata",cancelled:"Interrotta",unknown_no_retry:"Esito incerto"};
@@ -618,9 +676,9 @@ async function refreshPair(){
   }finally{pairLoading=false}
 }
 function renderIntegrations(b,c){
-  $("bark-status").textContent=b.configured?(b.last_result?.provider_accepted?"Ultima richiesta accettata da Bark · consegna da verificare":"Pronto · prova consigliata"):"Configura la chiave Bark in Railway";
+  $("bark-status").textContent=b.configured?(b.last_result?.provider_accepted?"Ultima richiesta accettata da Bark · consegna da verificare":"Pronto · prova consigliata"):"Configura la chiave Bark in Impostazioni · Connessioni";
   $("bark-previews").checked=!!b.previews;$("bark-previews").disabled=!b.configured;$("bark-enabled").checked=!!b.enabled;$("bark-enabled").disabled=!b.configured;$("bark-test").disabled=!b.configured;
-  $("icloud-contacts-status").textContent=c.syncing?"Sincronizzazione in corso…":!c.configured?"Configura account e password app iCloud in Railway":c.last_result?.ok===false?"Ultima sincronizzazione non riuscita":c.last_sync?c.count+" numeri · "+fmt(c.last_sync):"Pronto per la prima sincronizzazione";
+  $("icloud-contacts-status").textContent=c.syncing?"Sincronizzazione in corso…":!c.configured?"Configura account e password app iCloud in Impostazioni · Connessioni":c.last_result?.ok===false?"Ultima sincronizzazione non riuscita":c.last_sync?c.count+" numeri · "+fmt(c.last_sync):"Pronto per la prima sincronizzazione";
   $("icloud-contacts-enabled").checked=!!c.enabled;$("icloud-contacts-enabled").disabled=!c.configured;$("icloud-contacts-sync").disabled=!c.enabled||c.syncing;
 }
 async function refreshIntegrations(){const [b,c,cal]=await Promise.all([voiceCall("bark_status"),voiceCall("icloud_contacts_status"),call("calendar_status")]);renderIntegrations(b,c);renderCalendar(cal)}
@@ -649,6 +707,7 @@ function modelResult(label,r){
   return row(label,r.model+" · "+(r.ok?"Test riuscito"+(r.latency_ms!=null?" · "+r.latency_ms+" ms":""):decisionReason(r.reason)||"Test fallito"));
 }
 async function loadModelSettings(){
+  loadV18Costs().catch(e=>{if(authenticated)$("v18-cost-status").textContent=e.message;});
   if(geminiModelBusy)return;const epoch=generation;
   try{const d=await call("gemini_model_settings");if(authenticated&&epoch===generation)renderModelSettings(d)}
   catch(e){if(epoch===generation)$("gemini-model-status").textContent="Impostazioni non disponibili: "+e.message}
@@ -764,6 +823,94 @@ submit("webhook-form",async()=>{
   $("webhook-form").reset();$("webhook-secret").value=r.signing_secret||"";$("webhook-issued").hidden=false;
   $("webhook-secret").select();await loadApiKeys();
 });
+
+let v18CostRevision=null,v18PriceRevision=null,v18FreeRevision=null,v18ReactiveRevision=null,v18FreeHold=null;
+function resetV18Costs(){resetV18Attempts();v18CostRevision=null;v18PriceRevision=null;v18FreeRevision=null;v18ReactiveRevision=null;v18FreeHold=null;$("v18-reactive-form").reset();$("v18-reactive-save").disabled=true;$("v18-free-hold-clear").hidden=true;$("v18-free-form").reset();$("v18-free-save").disabled=true;$("v18-free-status").textContent="";$("v18-price-form").reset();$("v18-price-save").disabled=true;$("v18-price-status").textContent="";$("v18-cost-save").disabled=true;$("v18-batch-save").disabled=true;$("v18-total").value="";$("v18-audio").value="";$("v18-cost-confirm").checked=false;$("v18-cost-status").textContent="";$("v18-batch-status").textContent="";$("v18-batch-enabled").checked=false;}
+async function loadV18Costs(){const epoch=generation;const [c,b,p,f,r]=await Promise.all([call("v18_cost_status"),call("v18_memory_schedule"),call("v18_price_status"),call("v18_free_models_status"),call("v18_free_reactive_status")]);if(!authenticated||epoch!==generation)return;v18CostRevision=c.revision;v18PriceRevision=p.revision;v18FreeRevision=f.revision;v18ReactiveRevision=r.revision;v18FreeHold=f.cost_hold||null;$("v18-free-hold-clear").hidden=!v18FreeHold;$("v18-reactive-enabled").checked=r.enabled===true;$("v18-reactive-model").value=r.candidate?JSON.stringify(r.candidate,null,2):"";$("v18-reactive-chats").value=(r.chat_jids||[]).join("\n");$("v18-reactive-confirm").checked=false;$("v18-reactive-save").disabled=false;$("v18-free-candidates").value=JSON.stringify(f.candidates||[],null,2);$("v18-free-enabled").checked=f.enabled===true;$("v18-free-extractor").value=f.extractor?JSON.stringify(f.extractor,null,2):"";$("v18-free-reviewer").value=f.reviewer?JSON.stringify(f.reviewer,null,2):"";$("v18-free-confirm").checked=false;$("v18-free-save").disabled=false;$("v18-free-status").textContent=f.enabled?"Modalità gratuita attiva; qualifica sintetica, non certificazione semantica.":"Modelli da qualificare.";$("v18-prices").value=JSON.stringify(p.prices||{},null,2);$("v18-price-confirm").checked=false;$("v18-price-save").disabled=false;$("v18-price-status").textContent=p.source==="dashboard"?"Massimali salvati · routing economico con budget attivo.":"Massimali non ancora configurati dalla dashboard.";$("v18-total").value=c.configured?String(c.total/1e6):"";$("v18-audio").value=c.configured?String(c.audio_reserved/1e6):"";$("v18-cost-confirm").checked=false;$("v18-cost-save").disabled=false;$("v18-cost-status").textContent=c.configured?"Residuo contabile stimato: $"+(c.remaining/1e6).toFixed(6)+" · "+(c.settled_attempts||0)+" costi riconciliati, "+((c.unknown_attempts||0)+(c.reserved_attempts||0))+" riserve non riconciliate. Riserva stimata, non fattura. Per le chiamate imposta un massimale per sessione e modello (live_session_bounded:MODELLO e voice_probe_bounded:MODELLO).":"Nessun budget configurato. Serve una configurazione prezzi verificata prima dell'attivazione."; $("v18-batch-enabled").checked=b.scheduled===true;$("v18-batch-start").value=b.window?.start||"01:00";$("v18-batch-end").value=b.window?.end||"06:00";$("v18-batch-save").disabled=false;$("v18-batch-status").textContent=b.free_only?"Percorso gratuito esclusivo configurato, nessun fallback a pagamento.":"Percorso Gemini precedente; modelli gratuiti da qualificare.";}
+function microUSD(value){if(!/^\d+(?:\.\d{1,6})?$/.test(value))throw Error("Importo non valido.");const [a,b=""]=value.split(".");const n=Number(a)*1e6+Number(b.padEnd(6,"0"));if(!Number.isSafeInteger(n)||n>1e12)throw Error("Importo non valido.");return n;}
+submit("v18-cost-form",async()=>{if(v18CostRevision===null||!$("v18-cost-confirm").checked)throw Error("Conferma il budget.");const total=microUSD($("v18-total").value),audio=microUSD($("v18-audio").value);if(audio>total)throw Error("Riserva superiore al budget.");await call("v18_cost_configure",{confirmed:true,total_micros:total,audio_micros:audio,expected_revision:v18CostRevision});await loadV18Costs();notice("Budget salvato.");});
+submit("v18-price-form",async()=>{if(v18PriceRevision===null||!$("v18-price-confirm").checked)throw Error("Conferma i massimali.");let prices;try{prices=JSON.parse($("v18-prices").value)}catch{throw Error("Tabella JSON non valida.")}await call("v18_price_configure",{confirmed:true,prices,expected_revision:v18PriceRevision});await loadV18Costs();notice("Massimali salvati.");});
+$("v18-free-hold-clear").onclick=()=>manage($("v18-free-hold-clear"),async()=>{if(!v18FreeHold||!window.confirm("Hai verificato il costo effettivo presso OpenRouter?"))return;await call("v18_free_hold_clear",{confirmed:true,expected:v18FreeHold});await loadV18Costs();});
+submit("v18-reactive-form",async()=>{if(v18ReactiveRevision===null||!$("v18-reactive-confirm").checked)throw Error("Conferma il routing.");await call("v18_free_reactive_save",{confirmed:true,expected_revision:v18ReactiveRevision,enabled:$("v18-reactive-enabled").checked,candidate:JSON.parse($("v18-reactive-model").value||"null"),chat_jids:$("v18-reactive-chats").value.split(/\s+/).filter(Boolean)},60000);await loadV18Costs();notice("Routing salvato.");});
+submit("v18-free-form",async()=>{if(v18FreeRevision===null||!$("v18-free-confirm").checked)throw Error("Conferma i provider.");const read=id=>JSON.parse($(id).value||"null");await call("v18_free_models_save",{confirmed:true,expected_revision:v18FreeRevision,enabled:$("v18-free-enabled").checked,candidates:read("v18-free-candidates"),extractor:read("v18-free-extractor"),reviewer:read("v18-free-reviewer")});await loadV18Costs();notice("Configurazione OpenRouter salvata.");});
+submit("v18-batch-form",async()=>{const window=$("v18-batch-enabled").checked?{start:$("v18-batch-start").value,end:$("v18-batch-end").value,timezone:"Europe/Rome",days:[1,2,3,4,5,6,7]}:null;await call("v18_memory_schedule_save",{confirmed:true,window});await loadV18Costs();notice("Fascia salvata.");});
+
+let v18ConnectionItems=[],v18ConnectionEdit=null,v18ConnectionEpoch=0;
+function cancelV18Credential(){v18ConnectionEdit=null;const form=$("v18-connection-form");form.reset();form.hidden=true;$("v18-connection-account-wrap").hidden=true;$("v18-connection-account").required=false;$("v18-connection-secret").required=true;$("v18-connection-secret").disabled=false;$("v18-connection-save").disabled=false;}
+function resetV18Connections(){resetV18CalendarSelection();v18ConnectionEpoch++;v18ConnectionItems=[];cancelV18Credential();$("v18-connections-list").replaceChildren();$("v18-connections-status").textContent="";}
+function editV18Credential(item,disable){cancelV18Credential();v18ConnectionEdit={name:item.name,revision:item.revision,disable,paired:item.paired===true};$("v18-connection-account-wrap").hidden=disable||!item.paired;$("v18-connection-account").required=!disable&&item.paired===true;$("v18-connection-account").type=item.name==="GOOGLE_OAUTH"?"text":"email";$("v18-connection-account-label").textContent=item.name==="GOOGLE_OAUTH"?"OAuth Client ID":"Account iCloud (email)";$("v18-connection-secret-label").textContent=item.name==="GOOGLE_OAUTH"?"OAuth Client Secret":item.paired?"Password specifica per l’app":"Nuova chiave API o chiave dispositivo";$("v18-connection-title").textContent=(disable?"Disconnetti ":"Configura ")+item.label;$("v18-connection-secret").required=!disable;$("v18-connection-secret").disabled=disable;$("v18-connection-save").textContent=disable?"Conferma disconnessione":"Verifica e salva";$("v18-connection-form").hidden=false;$("v18-connection-password").focus();}
+async function loadV18Connections(){
+ const epoch=generation,local=++v18ConnectionEpoch;cancelV18Credential();
+ try{
+  const data=await call("v18_connections_status");
+  if(!authenticated||epoch!==generation||local!==v18ConnectionEpoch)return;
+  v18ConnectionItems=Array.isArray(data.services)?data.services:[];
+  $("v18-connections-status").textContent=data.vault_ready?"Archivio cifrato disponibile. Le chiavi non sono mai mostrate.":"Archivio cifrato non disponibile. Serve configurare il ripristino sul server.";
+  const list=$("v18-connections-list");list.replaceChildren();
+  for(const item of v18ConnectionItems){
+   const controls=node("div",null,"actions");
+   const set=node("button",item.configured?"Sostituisci":"Collega");set.type="button";set.disabled=!data.vault_ready;set.onclick=()=>editV18Credential(item,false);controls.append(set);
+   if(item.configured||item.source==="dashboard"){const off=node("button","Disconnetti","quiet");off.type="button";off.disabled=!data.vault_ready;off.onclick=()=>editV18Credential(item,true);controls.append(off);}
+   const states={dashboard:"Configurata dalla dashboard",server:"Configurazione server precedente",missing:"Non collegata",disabled:"Disconnessa"};
+   list.append(row(item.label,(states[item.source]||"Stato sconosciuto")+(item.source==="dashboard"&&!item.configured?" · credenziale non utilizzabile":""),controls));
+  }
+ }catch(e){if(epoch===generation&&local===v18ConnectionEpoch)$("v18-connections-status").textContent=e.message;}
+}
+$("v18-connections-refresh").onclick=()=>manage($("v18-connections-refresh"),loadV18Connections);
+$("v18-connection-cancel").onclick=cancelV18Credential;
+$("v18-connections-panel").addEventListener("toggle",()=>{if(!$("v18-connections-panel").open)cancelV18Credential();});
+submit("v18-connection-form",async()=>{const edit=v18ConnectionEdit;if(!edit||!$("v18-connection-confirm").checked)throw Error("Conferma la modifica.");const payload={name:edit.name,expected_revision:edit.revision,disable:edit.disable,confirmed:true,password:$("v18-connection-password").value};if(!edit.disable){payload.credential=$("v18-connection-secret").value;if(edit.paired)payload.account=$("v18-connection-account").value;}cancelV18Credential();try{const result=await call("v18_connections_save",payload,50000);await loadV18Connections();notice(edit.disable?"Connessione disattivata.":result.verification?.verified?"Connessione verificata e salvata.":result.verification?.oauth_consent_required?"Client OAuth salvato. Autorizza Google Calendar dalla sezione Connessioni.":"Chiave salvata. Usa il test del servizio per verificare il dispositivo.");}finally{payload.password="";if("credential" in payload)payload.credential="";if("account" in payload)payload.account="";}});
+
+let v18BenchmarkEpoch=0,v18BenchmarkBusy=false,v18BenchmarkStopped=false;
+function resetV18Benchmark(){v18BenchmarkEpoch++;v18BenchmarkStopped=true;v18BenchmarkBusy=false;for(const id of ["v18-benchmark-model","v18-benchmark-run"]){$(id).replaceChildren();$(id).disabled=true;}for(const id of ["v18-benchmark-start","v18-benchmark-next","v18-benchmark-stop"])$(id).disabled=true;$("v18-benchmark-results").replaceChildren();$("v18-benchmark-status").textContent="";}
+function benchmarkOption(value,label){const el=node("option",label);el.value=value;return el;}
+function renderV18Benchmark(v){$("v18-benchmark-status").dataset.runId=v.run_id||"";$("v18-benchmark-status").textContent=(v.run_id?"Run "+v.run_id+" · ":"")+v.attempted+"/"+v.total+" casi · "+v.correct+" corretti · "+v.failures+" errori · "+v.uncertain+" incerti"+(v.complete?" · completato":"");$("v18-benchmark-results").replaceChildren(...v.results.map(x=>row("Caso "+(x.index+1),x.state==="uncertain"?"Esito incerto, non ripetuto":("Atteso: "+x.expected+" · ottenuto: "+(x.predicted||"errore")+" · "+x.latency_ms+" ms"))));$("v18-benchmark-next").disabled=v.attempted>=v.total;}
+async function loadV18Benchmarks(preferred){const epoch=generation,local=++v18BenchmarkEpoch;const [c,r]=await Promise.all([call("v18_benchmark_catalog"),call("v18_benchmark_runs")]);if(!authenticated||epoch!==generation||local!==v18BenchmarkEpoch)return;const m=$("v18-benchmark-model"),s=$("v18-benchmark-run");m.replaceChildren(...c.models.map(x=>benchmarkOption(x,x)));m.disabled=!c.models.length;$("v18-benchmark-start").disabled=m.disabled;s.replaceChildren(...r.runs.map(x=>benchmarkOption(x.run_id,x.model+" · "+new Date(x.created_ms).toLocaleString("it-IT"))));s.disabled=!r.runs.length;if(preferred)s.value=preferred;if(s.value)await loadV18BenchmarkProgress();else $("v18-benchmark-status").textContent="Nessuna valutazione registrata.";}
+async function loadV18BenchmarkProgress(){const id=$("v18-benchmark-run").value,epoch=generation,local=v18BenchmarkEpoch;if(!id)return;const v=await call("v18_benchmark_progress",{run_id:id});if(authenticated&&epoch===generation&&local===v18BenchmarkEpoch&&id===$("v18-benchmark-run").value)renderV18Benchmark(v);}
+$("v18-benchmark-refresh").onclick=()=>manage($("v18-benchmark-refresh"),()=>loadV18Benchmarks());
+$("v18-benchmark-start").onclick=()=>manage($("v18-benchmark-start"),async()=>{if(v18BenchmarkBusy)return;const r=await call("v18_benchmark_start",{model:$("v18-benchmark-model").value,confirmed:true});await loadV18Benchmarks(r.run_id);});
+$("v18-benchmark-run").onchange=()=>manage(null,loadV18BenchmarkProgress);
+$("v18-benchmark-stop").onclick=()=>{v18BenchmarkStopped=true;};
+$("v18-benchmark-next").onclick=()=>manage(null,async()=>{if(v18BenchmarkBusy)return;const id=$("v18-benchmark-run").value,epoch=generation,local=v18BenchmarkEpoch;if(!id)return;v18BenchmarkBusy=true;v18BenchmarkStopped=false;$("v18-benchmark-stop").disabled=false;$("v18-benchmark-start").disabled=true;$("v18-benchmark-run").disabled=true;$("v18-benchmark-refresh").disabled=true;$("v18-benchmark-next").disabled=true;try{for(let i=0;i<200&&!v18BenchmarkStopped&&authenticated&&epoch===generation&&local===v18BenchmarkEpoch;i++){const v=await call("v18_benchmark_advance",{run_id:id,confirmed:true},35000);if(epoch!==generation||local!==v18BenchmarkEpoch)return;renderV18Benchmark(v);$("v18-benchmark-next").disabled=true;if(v.attempted>=v.total||v.failures>0||v.uncertain>0)break;}}finally{if(epoch===generation&&local===v18BenchmarkEpoch){v18BenchmarkBusy=false;$("v18-benchmark-stop").disabled=true;$("v18-benchmark-start").disabled=false;$("v18-benchmark-run").disabled=false;$("v18-benchmark-refresh").disabled=false;await loadV18BenchmarkProgress();}}});
+$("v18-benchmark-panel").addEventListener("toggle",()=>{if(!$("v18-benchmark-panel").open)v18BenchmarkStopped=true;});
+
+let v18CalendarSelection=null;
+function resetV18CalendarSelection(){v18CalendarSelection=null;$("v18-calendar-selection").hidden=true;$("v18-calendar-options").replaceChildren();$("v18-calendar-selection-status").textContent="";}
+$("v18-calendar-cancel").onclick=resetV18CalendarSelection;
+$("v18-calendar-discover").onclick=()=>manage($("v18-calendar-discover"),async()=>{
+ resetV18CalendarSelection();const epoch=generation;const r=await call("v18_calendar_selection_list",{},30000);if(epoch!==generation)return;
+ v18CalendarSelection={revision:r.revision,credentialRevision:r.credential_revision};const selected=new Set(r.selected||[]);
+ for(const cal of r.calendars||[]){const label=document.createElement("label");label.className="check";const input=document.createElement("input");input.type="checkbox";input.value=cal.alias;input.checked=selected.has(cal.alias);label.append(input,document.createTextNode(" "+(cal.display_name||cal.alias)));$("v18-calendar-options").append(label);}
+ $("v18-calendar-selection-status").textContent=r.reconfirmation_required?"Credenziali aggiornate: conferma nuovamente la selezione.":"Seleziona i calendari da usare per la disponibilità.";
+ $("v18-calendar-selection").hidden=false;
+});
+submit("v18-calendar-selection",async()=>{
+ const selection=v18CalendarSelection;if(!selection)throw Error("Ricarica i calendari.");
+ const aliases=Array.from($("v18-calendar-options").querySelectorAll("input:checked"),e=>e.value);
+ if(aliases.length<1||aliases.length>5)throw Error("Seleziona da 1 a 5 calendari.");
+ const epoch=generation;await call("v18_calendar_selection_save",{aliases,expected_revision:selection.revision,credential_revision:selection.credentialRevision,confirmed:true},30000);
+ if(epoch!==generation)return;resetV18CalendarSelection();await refreshIntegrations();voiceNotice("Selezione salvata. Verifica ora la disponibilità.");
+});
+
+let v18AttemptsOffset=0,v18AttemptsEpoch=0;
+function resetV18Attempts(){v18AttemptsEpoch++;v18AttemptsOffset=0;$("v18-cost-attempts-list").replaceChildren();$("v18-cost-attempts-panel").open=false;$("v18-cost-attempts-prev").disabled=true;$("v18-cost-attempts-next").disabled=true;}
+async function loadV18Attempts(offset=0){
+ const epoch=generation,local=++v18AttemptsEpoch;const v=await call("v18_cost_attempts",{offset});if(!authenticated||epoch!==generation||local!==v18AttemptsEpoch)return;
+ v18AttemptsOffset=v.offset;$("v18-cost-attempts-prev").disabled=offset===0;$("v18-cost-attempts-next").disabled=!v.has_more;
+ const root=$("v18-cost-attempts-list");root.replaceChildren();
+ for(const x of v.attempts){const controls=node("div",null,"actions");if(x.manual_reconciliation_allowed)controls.append(action("Riconcilia",async()=>{
+  if(!authenticated||epoch!==generation||local!==v18AttemptsEpoch)return;const amount=window.prompt("Costo effettivo della singola richiesta in micro-USD. Nessuna stima.",String(x.charged));if(amount===null)return;
+  if(!/^\d+$/.test(amount)||!Number.isSafeInteger(Number(amount)))throw Error("Importo non valido.");const receipt=window.prompt("Identificativo univoco della ricevuta della singola richiesta (non segreti, non fattura aggregata).");if(!receipt)return;
+  if(!window.confirm("Confermi la verifica esterna del costo attribuibile a questa richiesta?"))return;
+  await call("v18_cost_owner_reconcile",{confirmed:true,id:x.id,actual_micros:Number(amount),expected_charged:x.charged,receipt});await loadV18Attempts(v18AttemptsOffset);await loadV18Costs();
+ }));
+ root.append(row(x.kind||"Richiesta precedente",[(x.model||"Modello non registrato"),x.id,x.state,x.source||"Fonte non registrata","Riserva "+x.reserved+" · addebito "+x.charged].join(" · "),controls));}
+ if(!v.attempts.length)root.append(node("p","Nessun movimento registrato.","muted"));
+}
+$("v18-cost-attempts-panel").addEventListener("toggle",()=>{if(authenticated&&$("v18-cost-attempts-panel").open)loadV18Attempts(0).catch(e=>notice(e.message));});
+$("v18-cost-attempts-refresh").onclick=()=>manage(null,()=>loadV18Attempts(v18AttemptsOffset));
+$("v18-cost-attempts-prev").onclick=()=>manage(null,()=>loadV18Attempts(Math.max(0,v18AttemptsOffset-50)));
+$("v18-cost-attempts-next").onclick=()=>manage(null,()=>loadV18Attempts(v18AttemptsOffset+50));
 let favorites=[];
 async function loadFavorites(){const v=await call("favorites");favorites=Array.isArray(v)?v:[];$("today-favorites").replaceChildren(...favorites.map(c=>row(c.name,"Contatto preferito",action("Apri",async()=>{showPage("messages");await choose(c)}))));if(!favorites.length)$("today-favorites").append(node("p","Aggiungi preferiti dalla scheda persona.","muted"))}
 $("person-favorite").onclick=()=>manage($("person-favorite"),async()=>{const c=selected;if(!c)return;favorites=await call("favorite_save",{jid:c.jid,name:c.name,enabled:!favorites.some(f=>f.jid===c.jid)});if(selected===c)$("person-favorite").textContent=favorites.some(f=>f.jid===c.jid)?"Rimuovi dai preferiti":"Aggiungi ai preferiti"});
@@ -828,16 +975,18 @@ async function loadMemory(){
      const card=node("button",null,"memory-contact-card");card.type="button";
      const avatar=node("span",g.key===""?"O":(g.name||"C").slice(0,2).toUpperCase(),"memory-avatar");avatar.setAttribute("aria-hidden","true");
      const body=node("span",null,"memory-card-copy");body.append(node("strong",g.name),node("small",g.key===""?"Memorie su di te":g.key.endsWith("@g.us")?"Gruppo":g.key),node("span",g.pending+" da confermare · "+g.confirmed+" confermate","memory-counts"),node("small","Aggiornata "+fmt(g.updated_ms/1000)));
-     card.append(avatar,body);card.onclick=()=>manage(card,async()=>{memoryGroup=g;memoryGroupPage=memoryPage;memoryPage=0;await loadMemory()});root.append(card);
+     card.append(avatar,body);card.onclick=()=>manage(card,async()=>{const previous=memoryPage;memoryGroup=g;memoryGroupPage=previous;memoryPage=0;try{await loadMemory()}catch(e){memoryGroup=null;memoryPage=previous;throw e}});root.append(card);
    }
    if(!root.children.length)root.append(node("p","Nessun contatto in questa vista.","muted"));return;
  }
  for(const r of d.records||[]){
    const info=r.data||{},el=node("div",null,"voice-record"),direct=/^(?:[0-9]+@(lid|s\.whatsapp\.net)|[0-9]+(?:-[0-9]+)*@g\.us)$/.test(r.chat_jid||"");
+   const groupChat=(r.chat_jid||"").endsWith("@g.us"),canUse=direct&&(!groupChat||r.group_memory_use_permitted===true);
    const contact=r.contact_name||state?.contacts?.find(c=>c.jid===r.chat_jid)?.name||(direct?"Contatto "+r.chat_jid:"Memoria personale");
    const title=node("textarea");title.value=info.text||"";title.maxLength=8000;title.rows=3;title.setAttribute("aria-label","Testo della memoria");
    const subject=info.subject==="owner"?"Owner":info.subject==="shared"?"Owner e "+contact:info.subject==="contact"||info.subject==="group"?contact:contact;
-   el.append(node("strong",subject),node("small",r.chat_jid?"Chat: "+contact:"Memoria personale"),node("p",info.status==="retracted"?"Ritirata":info.confirmed_by_user?(info.shareable?"Confermata · uso autorizzato per la chat":"Confermata · privata"):"Da confermare"),title);
+   el.append(node("strong",subject),node("small",r.chat_jid?"Chat: "+contact:"Memoria personale"),node("p",info.status==="retracted"?"Ritirata":info.confirmed_by_user?(info.owner_global?"Confermata · tutte le chat autorizzate":info.shareable?"Confermata · solo chat di origine":"Confermata · privata"):"Da confermare"),title);
+   if(groupChat&&!canUse)el.append(node("p","Uso automatico disabilitato: puoi confermare privatamente o abilitare la memoria nelle impostazioni del gruppo.","muted"));
    if(r.possible_duplicate===true)el.append(node("p","Possibile duplicato nella stessa chat. Nessuna unione automatica.","muted"));
    if(info.why_useful)el.append(node("p",info.why_useful,"muted"));
    const sources=Array.isArray(info.sources)?info.sources:[];
@@ -847,7 +996,7 @@ async function loadMemory(){
    const review=async(decision,confirmed=false)=>{await call("memory_review_save",{kind:r.kind,record_id:r.record_id,decision,confirmed,text:title.value,expected_updated_ms:r.updated_ms,expected_data:info});await loadMemory()};
    if(info.status==="active"&&!info.confirmed_by_user){
      buttons.append(action("Conferma privata",()=>review("confirm")));
-     if(direct)buttons.append(action("Conferma e usa in chat",async()=>{
+     if(canUse)buttons.append(action("Conferma e usa in chat",async()=>{
        if(title.value!==info.text)throw Error("Salva prima la correzione.");
        if(window.confirm("Confermi la memoria e autorizzi Bea a usarla soltanto in questa chat?"))await review("confirm_use",true);
      }));
@@ -855,12 +1004,15 @@ async function loadMemory(){
    if(info.status==="active"){
      buttons.append(action("Salva correzione",()=>review("save")),action("Ritira",()=>review("retract")));
    }
-   if(info.confirmed_by_user&&info.status==="active"&&direct){
-     buttons.append(action(info.shareable?"Revoca uso nella chat":"Autorizza uso nella chat",async()=>{
+   if(info.confirmed_by_user&&info.status==="active"){
+     const setScope=async(scope,question)=>{
        if(title.value!==info.text)throw Error("Salva prima la correzione.");
-       if(!window.confirm(info.shareable?"Revocare l’uso di questa memoria?":"Autorizzi Bea a usare questa informazione soltanto nella chat indicata?"))return;
-       await call("memory_grant",{kind:r.kind,record_id:r.record_id,expected_data:info,confirmed:true,permit:!info.shareable});await loadMemory();
-     }));
+       if(!window.confirm(question))return;
+       await call("memory_scope",{kind:r.kind,record_id:r.record_id,expected_data:info,confirmed:true,scope});await loadMemory();
+     };
+     if(info.shareable)buttons.append(action("Mantieni privata",()=>setScope("private","Revocare l’uso automatico di questa memoria in tutte le chat?")));
+     if(canUse&&(!info.shareable||info.owner_global))buttons.append(action("Solo questa chat",()=>setScope("chat","Consentire l’uso soltanto nella chat di origine?")));
+     if(!groupChat&&r.kind==="memory"&&info.subject==="owner"&&!info.owner_global)buttons.append(action("Tutte le chat",()=>setScope("global","Autorizzi Bea a usare questo fatto personale anche con altri contatti e nei gruppi abilitati? Non scegliere questa opzione per informazioni riservate o relative a terzi.")));
    }
    el.append(buttons);root.append(el);
  }
@@ -924,9 +1076,8 @@ function guardianSummary(g){
   return mode+" · "+details.join(" · ");
 }
 function adaptiveSummary(s,f){
-  if(!s||s.mode!=="shadow")return "Valutazione decisionale non attiva";
-  if(!f||f.state!=="evaluated")return "Modalità osservazione · valutazione in attesa";
-  return "Modalità osservazione · "+(f.observed_owner_followups||0)+" risposte manuali da valutare · nessuna modifica automatica delle regole";
+  if(!f||f.state!=="evaluated")return "Valutazione decisionale in attesa";
+  return (f.samples||0)+" esiti valutati · "+(f.accuracy==null?"accuratezza non misurata":(100*f.accuracy).toFixed(1)+"% accuracy")+" · nessuna modifica automatica delle regole";
 }
 const decisionFeedbackLabels={correct:"Corretta",should_reply:"Doveva rispondere",should_skip:"Doveva tacere",should_review:"Doveva chiedermi"};
 function decisionFeedbackRow(r){
@@ -940,6 +1091,22 @@ function decisionFeedbackRow(r){
   }
   return el;
 }
+async function loadBlindReview(){
+  const epoch=generation;const root=$("blind-review");root.replaceChildren(node("p","Caricamento…","muted"));
+  const [result,metrics]=await Promise.all([call("blind_review_next"),call("blind_review_metrics")]);
+  if(!authenticated||epoch!==generation)return;
+  root.replaceChildren(node("p",`${metrics.labeled_total||0} valutazioni · ${metrics.samples||0} decisioni storiche confrontabili`,"muted"));
+  const bm=metrics.current_engine_sandbox;if(bm)root.append(node("p",`Motore attuale: ${bm.samples||0} casi · accuracy ${bm.accuracy==null?"—":(bm.accuracy*100).toFixed(1)+"%"} · F1 ${bm.macro_f1==null?"—":bm.macro_f1.toFixed(3)}`,"muted"));
+  const c=result.case;if(!c){root.append(node("p","Nessun caso disponibile."));return}
+  for(const t of c.context||[])root.append(node("p",(t.role==="contact"?"Contatto: ":"Messaggio precedente: ")+t.text,"muted"));
+  root.append(node("h3","Messaggio da valutare"),node("p",state?.contacts?.find(x=>x.jid===c.jid)?.name||"Conversazione privata","muted"),node("p",c.incoming));
+  const answer=node("textarea");answer.maxLength=4000;answer.rows=3;answer.placeholder="Come avresti voluto che rispondesse? (facoltativo)";answer.setAttribute("aria-label","Risposta desiderata");root.append(answer);
+  const buttons=node("div",null,"actions");root.append(buttons);
+  const save=async label=>{const r=await call("blind_review_save",{jid:c.jid,mid:c.mid,revision:c.revision,label,expected_reply:label==="reply"?answer.value.trim():""});if(!authenticated||epoch!==generation)return;root.replaceChildren(node("p","Valutazione salvata. Nessun messaggio inviato."),node("p","Esito osservato: "+labelBlindState(r.observed_state),"muted"));if(r.following_manual_candidate)root.append(node("p","Messaggio manuale successivo: "+r.following_manual_candidate));const compared=node("div");root.append(action("Misura Bea con Gemini",async()=>{const v=await call("blind_review_evaluate",{jid:c.jid,mid:c.mid,revision:c.revision,confirmed:true},60000);if(!authenticated||epoch!==generation||!compared.isConnected)return;compared.replaceChildren(node("p","Decisione del motore attuale: "+labelBlindState(v.observed_state)),node("p",v.reply||"Nessuna risposta testuale."));}),compared,action("Prossimo caso",loadBlindReview));};
+  buttons.append(action("Doveva rispondere",()=>save("reply")),action("Doveva tacere",()=>save("skip")),action("Doveva chiedermi",()=>save("review")));
+}
+function labelBlindState(v){return ({accepted:"risposta accettata",draft_ready:"bozza",skipped:"nessuna risposta",needs_owner:"intervento umano",not_evaluated:"non valutato da Bea"})[v]||"non disponibile"}
+$("blind-review-next").onclick=()=>loadBlindReview().catch(e=>notice(e.message));
 let todayBusy=false;
 const todayVisible=()=>!$("today-page").hidden||(!$("settings-page").hidden&&["mode","organizer","links"].some(n=>!$("setting-"+n).hidden));
 async function refreshToday(){
@@ -1056,7 +1223,8 @@ async function showSettingsArea(area){
     $("settings-"+name+"-open").classList.toggle("active",active);
     $("settings-"+name+"-open").setAttribute("aria-pressed",String(active));
   }
-  if(next!=="links")clearQr();
+  if(next!=="links"){clearQr();cancelV18Credential();}
+  if(next==="links")await loadV18Connections();
   if(next==="ai")await loadModelSettings();
   if(["mode","organizer","links"].includes(next))await refreshToday();
   if(next==="security")await loadAccountSettings();
@@ -1074,6 +1242,58 @@ $("bea-test-reset").onclick=resetBeaTest;
 function calendarTrace(v){if(!v)return "";return v.verified===true?(v.lesson?"iCloud verificato · lezione":v.school_commitment?"iCloud verificato · scuola":v.busy?"iCloud verificato · impegni":"iCloud verificato · nessun evento rilevato"):"iCloud: lettura incompleta o non disponibile";}
 $("bea-calendar-check").onclick=()=>manage($("bea-calendar-check"),async()=>{const epoch=generation,local=testGeneration;const v=await call("calendar_today",{},45000);if(epoch!==generation||local!==testGeneration)return;const root=$("bea-calendar-result");root.replaceChildren(node("p",calendarTrace(v)));for(const c of v.calendars||[])root.append(node("p",(c.name||"Calendario")+": "+(c.verified?c.event_resources+" risorse evento":"lettura non riuscita")));});
 submit("bea-test-form",async()=>{if(testBusy)return;const text=$("bea-test-input").value.trim();if(!text)return;testBusy=true;const epoch=generation,local=testGeneration;testTurns.push({role:"contact",text});testBubble("contact",text);$("bea-test-input").value="";try{const d=await call("simulate_bea",{turns:testTurns.slice(-20)},70000);if(epoch!==generation||local!==testGeneration)return;if(d.decision==="reply"&&d.reply){const parts=Array.isArray(d.messages)&&d.messages.length?d.messages:[d.reply];for(const part of parts){testTurns.push({role:"bea",text:part});testBubble("bea",part);}}else testBubble("bea",d.decision==="react"?"Reazione: "+d.reply:d.decision==="sticker"?"Sticker: "+d.reply:d.decision==="skip"?"Nessuna risposta":d.decision==="needs_owner"?"Bea non ha risposto automaticamente":"Azione non eseguita");$("bea-test-messages").append(node("p",[d.model||"Regola locale",decisionReason(d.reason),calendarTrace(d.calendar),"Simulazione · nessun invio"].filter(Boolean).join(" · "),"test-trace"));}catch(e){if(epoch===generation&&local===testGeneration)testBubble("bea","Test non riuscito: "+e.message);}finally{if(local===testGeneration)testBusy=false;}});
+
+let v18InitiativeEpoch=0;
+function resetV18Initiatives(){v18InitiativeEpoch++;$("v18-initiative-list").replaceChildren();}
+async function loadV18Initiatives(){const epoch=generation,local=++v18InitiativeEpoch;const v=await call("v18_initiatives",{limit:30});if(!authenticated||epoch!==generation||local!==v18InitiativeEpoch)return;const root=$("v18-initiative-list");root.replaceChildren();for(const x of v.candidates||[]){const controls=node("div",null,"actions");controls.append(action("Scarta",async()=>{await call("v18_initiative_dismiss",{confirmed:true,work_id:x.work_id,source_revision:x.source_revision});await loadV18Initiatives();}));root.append(row(x.title||"Sollecito",new Date(x.due_at).toLocaleString("it-IT")+" · "+(x.follow_up_permission_current?"Delega presente":"Delega assente o sospesa")+" · nessun invio",controls));}if(!v.candidates?.length)root.append(node("p","Nessun sollecito rilevato.","muted"));}
+$("v18-initiative-refresh").onclick=()=>manage($("v18-initiative-refresh"),loadV18Initiatives);
+$("v18-initiative-panel").addEventListener("toggle",()=>{if($("v18-initiative-panel").open&&authenticated)manage(null,loadV18Initiatives);});
+
+let v18Project=null,v18ProjectEpoch=0;
+function resetV18Projects(){
+ v18ProjectEpoch++;v18Project=null;$("v18-project-form").reset();$("v18-project-list").replaceChildren();$("v18-project-detail").replaceChildren();$("v18-projects-panel").open=false;
+ $("v18-slots-result").replaceChildren();$("v18-slots-form").reset();$("v18-slots-inputs").replaceChildren();$("v18-sim-slots").open=false;addV18Slot();
+}
+async function loadV18Projects(){
+ const epoch=generation,local=++v18ProjectEpoch;const v=await call("v18_projects");
+ if(!authenticated||epoch!==generation||local!==v18ProjectEpoch)return;
+ const root=$("v18-project-list");root.replaceChildren(...(v.projects||[]).map(p=>action(p.data.name,()=>loadV18Project(p.record_id))));
+ if(!v.projects?.length)root.append(node("p","Nessun progetto registrato.","muted"));
+}
+async function loadV18Project(id){
+ const epoch=generation,local=++v18ProjectEpoch;const v=await call("v18_project_detail",{project_id:id});
+ if(!authenticated||epoch!==generation||local!==v18ProjectEpoch)return;
+ v18Project=v.project;$("v18-project-name").value=v.project.data.name;$("v18-project-chats").value=(v.project.data.chat_jids||[]).join("\n");$("v18-project-confirm").checked=false;
+ const root=$("v18-project-detail"),c=v.coordination;root.replaceChildren(node("h3",v.project.data.name),node("p","Impegni collegati · nessuna condivisione automatica","muted"));
+ for(const w of c.linked_work||[])root.append(row(w.title||"Impegno",[(w.chat_jid||"Locale"),w.state,w.overdue?"Scaduto":""].filter(Boolean).join(" · "),action("Scollega",async()=>{if(v18Project?.record_id!==id)throw Error("Progetto cambiato.");await call("v18_project_work_link",{confirmed:true,work_id:w.record_id,project_id:null,expected_updated_ms:w.updated_ms,expected_data:w.data});await loadV18Project(id);})));
+ if(!c.linked_work?.length)root.append(node("p","Nessun impegno collegato.","muted"));
+ root.append(node("h3","Collega un impegno"));
+ for(const w of c.link_candidates||[])root.append(row(w.data.title,w.chat_jid||"Locale",action("Collega",async()=>{if(v18Project?.record_id!==id)throw Error("Progetto cambiato.");await call("v18_project_work_link",{confirmed:true,work_id:w.record_id,project_id:id,expected_updated_ms:w.updated_ms,expected_data:w.data});await loadV18Project(id);})));
+}
+$("v18-projects-refresh").onclick=()=>manage($("v18-projects-refresh"),loadV18Projects);
+$("v18-project-reset").onclick=()=>{v18ProjectEpoch++;v18Project=null;$("v18-project-form").reset();$("v18-project-detail").replaceChildren();};
+$("v18-projects-panel").addEventListener("toggle",()=>{if(authenticated&&$("v18-projects-panel").open)loadV18Projects().catch(e=>notice(e.message));});
+submit("v18-project-form",async()=>{const p=v18Project,args={confirmed:$("v18-project-confirm").checked,name:$("v18-project-name").value.trim(),chat_jids:$("v18-project-chats").value.split(/\s+/).filter(Boolean)};if(p)Object.assign(args,{record_id:p.record_id,expected_updated_ms:p.updated_ms,expected_data:p.data});const r=await call("v18_project_save",args);await loadV18Projects();await loadV18Project(r.record_id);notice("Progetto salvato.");});
+function addV18Slot(){
+ const root=$("v18-slots-inputs");if(root.children.length>=4)return;
+ const block=node("div",null,"voice-fields"),a=node("input"),b=node("input");a.type=b.type="datetime-local";a.required=b.required=true;a.setAttribute("aria-label","Inizio appuntamento");b.setAttribute("aria-label","Fine appuntamento");
+ const first=node("label","Inizio"),second=node("label","Fine");first.append(a);second.append(b);block.append(first,second,action("Rimuovi",()=>{if(root.children.length>1)block.remove();}));root.append(block);
+}
+$("v18-slot-add").onclick=addV18Slot;addV18Slot();
+submit("v18-slots-form",async()=>{const slots=Array.from($("v18-slots-inputs").children).map(block=>{const [a,b]=block.querySelectorAll("input");if(!a.value||!b.value||new Date(a.value)>=new Date(b.value))throw Error("Intervallo non valido.");return {start:new Date(a.value).toISOString(),end:new Date(b.value).toISOString()};});const epoch=generation;const v=await call("v18_calendar_simulate",{confirmed:true,slots,check_live:$("v18-slots-live").checked},60000);if(!authenticated||epoch!==generation)return;$("v18-slots-result").replaceChildren(...v.slots.map(x=>row(new Date(x.start).toLocaleString("it-IT"),x.overlaps.length?"Conflitto con altro intervallo simulato":x.possible===true?"Libero nei calendari verificati":x.possible===false?"Occupato":"Disponibilità non verificata")));});
+
+let v18Extensions=null,v18ExtensionEpoch=0;
+function resetV18Extensions(){v18ExtensionEpoch++;v18Extensions=null;$("v18-extension-form").reset();$("v18-extensions-list").replaceChildren();$("v18-extension-save").disabled=true;$("v18-extensions-panel").open=false;}
+async function loadV18Extensions(){
+ const epoch=generation,local=++v18ExtensionEpoch;const v=await call("v18_extensions_status");
+ if(!authenticated||epoch!==generation||local!==v18ExtensionEpoch)return;
+ v18Extensions=v;$("v18-extension-save").disabled=false;
+ const root=$("v18-extensions-list");root.replaceChildren(...v.extensions.map(x=>row(x.name,x.description+" · "+x.operation,action("Rimuovi",async()=>{if(v18Extensions!==v)throw Error("Ricarica il registro.");if(!window.confirm("Rimuovere "+x.name+"?"))return;await call("v18_extensions_save",{confirmed:true,expected_revision:v.revision,extensions:v.extensions.filter(r=>r.name!==x.name)});await loadV18Extensions();}))));
+ if(!v.extensions.length)root.append(node("p","Nessun comando locale.","muted"));
+}
+$("v18-extensions-refresh").onclick=()=>manage($("v18-extensions-refresh"),loadV18Extensions);
+$("v18-extensions-panel").addEventListener("toggle",()=>{if(authenticated&&$("v18-extensions-panel").open)loadV18Extensions().catch(e=>notice(e.message));});
+submit("v18-extension-form",async()=>{const v=v18Extensions;if(!v||!$("v18-extension-confirm").checked)throw Error("Conferma il comando.");const name=$("v18-extension-name").value.trim();const extension={name,description:$("v18-extension-description").value.trim(),operation:$("v18-extension-op").value,fixed_argument:$("v18-extension-arg").value.trim()};await call("v18_extensions_save",{confirmed:true,expected_revision:v.revision,extensions:[...v.extensions,extension]});$("v18-extension-form").reset();await loadV18Extensions();notice("Comando locale registrato.");});
 let eventStream=null,eventHealthy=false,eventTimer=0,eventTopics=new Set();
 function stopEvents(){if(eventStream)eventStream.close();eventStream=null;eventHealthy=false;clearTimeout(eventTimer);eventTimer=0;eventTopics.clear()}
 function startEvents(){
@@ -1126,11 +1346,12 @@ function renderLoginMode(configured,session=false,passkeyCount=0,passkeysEnabled
 async function refreshLoginMode(){const epoch=generation;try{const d=await call("account_status");if(epoch===generation)renderLoginMode(d.password_configured===true,d.authenticated===true,d.passkey_count||0,d.passkeys_enabled===true)}catch(e){if(epoch===generation){$("login-intro").textContent="Impossibile verificare l’accesso. Riprova.";}}}
 async function enterSession(){
   const s=await call("session_status");authenticated=true;updatePrivacyShield();startEvents();$("login").hidden=true;$("app").hidden=$("logout").hidden=$("nav-search").hidden=false;forgetOldAccess();
-  showPage("today"); const results=await Promise.allSettled([refresh(),openNotificationRoute()]); const errors=results.filter(r=>r.status==="rejected").map(r=>r.reason?.message||"Dati non disponibili"); if(errors.length)notice("Accesso riuscito. Alcuni dati non sono disponibili: "+errors.join(" · "));
+  showPage("today"); const results=await Promise.allSettled([refresh(),openNotificationRoute(),loadV18Release()]); const errors=results.filter(r=>r.status==="rejected").map(r=>r.reason?.message||"Dati non disponibili"); if(errors.length)notice("Accesso riuscito. Alcuni dati non sono disponibili: "+errors.join(" · "));
   return s;
 }
 async function signIn(password,access=""){
   generation++;
+  $("blind-review").replaceChildren();
   if(passwordConfigured===null){await refreshLoginMode();if(passwordConfigured===null)throw Error("Accesso non disponibile. Riprova.");}
   if(passwordConfigured){await call("session_login",{password},20000)}
   else{const code=enrollmentCode||access||oldAccess();if(!setupSession&&!code)throw Error("Apri il link di attivazione personale o inserisci il codice.");await call("account_setup",{password},20000,code);enrollmentCode="";passwordConfigured=true;forgetOldAccess()}
@@ -1254,3 +1475,22 @@ document.addEventListener("visibilitychange",()=>{if(document.hidden){stopEvents
 if ("serviceWorker" in navigator) {
   navigator.serviceWorker.register("/sw.js").catch(() => {});
 }
+
+let v18ReleaseRequest=0;
+function resetV18Release(){v18ReleaseRequest++;$("v18-release-panel").open=false;$("v18-release-state").textContent="Verifica versione del backend…";$("v18-release-features").replaceChildren();}
+async function loadV18Release(){
+ const epoch=generation,seq=++v18ReleaseRequest;
+ const panel=$("v18-release-panel"),status=$("v18-release-state"),root=$("v18-release-features");
+ status.textContent="Verifica versione del backend…";root.replaceChildren();
+ try{
+  const v=await call("v18_release_status");
+  if(epoch!==generation||seq!==v18ReleaseRequest||!authenticated)return;
+  if(v.api_version!==18){status.textContent="Interfaccia V18 · backend non compatibile. Le funzioni V18 non sono verificate.";panel.open=true;return;}
+  status.textContent="Interfaccia V18 · backend V18 · "+(v.release_ready===true?"qualificato":"sviluppo, qualificazione in corso")+".";
+  for(const [name,value] of [["Credenziali",v.vault_ready?"Archivio cifrato disponibile":"Archivio da configurare"],["Budget",v.budget_configured?"Configurato":"Non configurato"],["Memorie",v.memory_free_only?"Solo provider gratuiti":"Percorso Gemini"],["Comandi self-chat",v.self_chat_enabled?"Attivi":"Disattivati"],["Calendario iCloud",v.icloud_verified?"Disponibilità verificata":"Da configurare o verificare"],["Iniziative","Solo proposte, nessun invio autonomo"],["Benchmark",v.benchmark_cases+" casi sintetici disponibili"]]){
+   const line=node("p");line.append(node("strong",name+": "),document.createTextNode(value));root.append(line);
+  }
+  root.append(node("p","La presenza di una funzione non certifica i test live o la disponibilità in produzione.","muted"));
+ }catch(e){if(epoch!==generation||seq!==v18ReleaseRequest||!authenticated)return;status.textContent="Interfaccia V18 · backend non verificato o precedente. Nessuna nuova funzionalità è certificata.";panel.open=true;}
+}
+$("v18-release-refresh").onclick=()=>manage($("v18-release-refresh"),loadV18Release);

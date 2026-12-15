@@ -237,15 +237,17 @@ fn rank_approved(rows:Vec<Row>,q:&str,vector:Option<&[f32]>)->Vec<Value>{
         let score=similarity.map(|s|s.max(0.0)*0.75+local*0.25).unwrap_or(local);
         // Keep the approved set available for Gemini to evaluate tone and irony.
         // Ranking is an advisory signal, not authorization or automatic selection.
-        ranked.push((score,json!({"record_id":r.id,"description":meta["description"],"tone":meta["tone"],"avoid":meta["avoid"],"semantic_similarity":similarity,"relevance":score})));
+        ranked.push((score,json!({"record_id":r.id,"description":crate::context_engine::clip(meta["description"].as_str().unwrap_or(""),400),"tone":crate::context_engine::clip(meta["tone"].as_str().unwrap_or(""),100),"avoid":crate::context_engine::clip(meta["avoid"].as_str().unwrap_or(""),200),"semantic_similarity":similarity,"relevance":score})));
     }
     ranked.sort_by(|a,b|b.0.total_cmp(&a.0).then_with(||a.1["record_id"].as_str().cmp(&b.1["record_id"].as_str())));
-    ranked.into_iter().take(12).map(|(_,r)|r).collect()
+    ranked.into_iter().take(if crate::gemini_decisions::enabled(){32}else{12}).map(|(_,r)|r).collect()
 }
 pub async fn auto_candidates(s:&App,chat:&str,p:&Value,q:&str)->Result<Vec<Value>>{
     let rows=s.store.auto_rank_rows(chat,p,&global_ids())?;
     if rows.is_empty(){return Ok(vec![])}
-    if crate::gemini_decisions::enabled()&&rows.len()<=12{return Ok(rank_approved(rows,q,None))}
+    // Direct Decisions can inspect up to 32 approved candidates without a separate
+    // embedding call. Larger libraries retain semantic ranking.
+    if crate::gemini_decisions::enabled()&&rows.len()<=32{return Ok(rank_approved(rows,q,None))}
     let mut query=None;
     if std::env::var("V12_ENABLE_SEMANTIC").as_deref()==Ok("1")&&!q.is_empty()&&rows.iter().any(|r|r.model==semantic::MODEL&&r.vector.is_some()){
         if let (Ok(key),Ok(client))=(std::env::var("GEMINI_API_KEY"),super::provider_http::client()){

@@ -63,7 +63,7 @@ pub async fn bounded_json(mut r:reqwest::Response)->Result<Value>{
 pub async fn budgeted_json(st:&crate::store::Store,model:&str,kind:&str,request:reqwest::RequestBuilder)->Result<Value>{
     use anyhow::Context;
     let permit=super::provider_circuit::Permit::acquire(model)?;
-    st.provider_reserve(kind,1).context("provider_budget")?;
+    let attempt=st.provider_reserve_model(kind,Some(model),1).context("provider_budget")?;
     let started=std::time::Instant::now();
     let result=async{
         let r=request.send().await.map_err(|e|anyhow::anyhow!(request_reason(&e)))?;
@@ -71,6 +71,8 @@ pub async fn budgeted_json(st:&crate::store::Store,model:&str,kind:&str,request:
     }.await;
     crate::provider_budget::record(st,model,kind,result.as_ref().ok(),started.elapsed().as_millis() as u64);
     permit.finish(match &result{Ok(_)=>super::provider_circuit::Outcome::Success,Err(e)=>super::provider_circuit::classify(&e.to_string())});
+    // Gemini does not return invoice amounts. Keep the reservation until verified reconciliation.
+    crate::cost_ledger::reconcile(st,attempt.as_deref(),None)?;
     result
 }
 fn append_bounded(body:&mut Vec<u8>,chunk:&[u8])->Result<()>{
@@ -134,6 +136,24 @@ pub fn selected_model(st:&crate::store::Store,role:&str)->Result<String>{selecte
 pub fn text_model(st:&crate::store::Store)->Result<String>{selected_model(st,"text")}
 pub fn expert_model(st:&crate::store::Store,search:bool)->Result<String>{selected_model(st,if search{"search"}else{"reasoning"})}
 pub fn text_attempt_models(st:&crate::store::Store)->Result<Vec<String>>{let v=selected(st)?;let mut result=vec![v["text"].as_str().ok_or_else(||anyhow::anyhow!("provider_configuration"))?.to_owned()];let fallback=v["fallback"].as_str().ok_or_else(||anyhow::anyhow!("provider_configuration"))?;if !result.iter().any(|m|m==fallback){result.push(fallback.to_owned())}Ok(result)}
+pub fn routed_text_models(st:&crate::store::Store,kind:&str,alternate:Option<&str>)->Result<Vec<String>>{
+    use crate::cost_router::{Model,Provider,Task};
+    let names=text_attempt_models(st)?;
+    let Some((budget,costs))=st.v18_route_snapshot(kind,&names)?else{return Ok(names)};
+    let tests=st.dash_setting("gemini_model_tests")?;
+    let circuit=crate::provider_circuit::status();
+    let now=chrono::Utc::now().timestamp();
+    let candidates=names.iter().zip(costs).map(|(name,cost)|{
+        let record=["text","fallback"].iter().filter_map(|role|tests.get(*role)).find(|v|v["model"]==name.as_str()&&v["ok"]==true&&v["credential_revision"].as_i64()==Some(crate::credentials::revision("GEMINI_API_KEY"))&&v["at"].as_i64().is_some_and(|t|t<=now&&now-t<=30*86400));
+        let available=!circuit["models"].as_array().into_iter().flatten().any(|v|v["model"]==name.as_str()&&matches!(v["state"].as_str(),Some("open"|"half_open")));
+        Model{provider:Provider::Gemini,id:name.as_str(),tasks:&[Task::Text],qualified:record.is_some(),available,privacy_approved:true,max_cost_micros:cost,latency_ms:record.and_then(|v|v["latency_ms"].as_u64()).unwrap_or(u64::MAX)}
+    }).collect::<Vec<_>>();
+    let mut remaining=candidates;let mut ordered=Vec::new();
+    // Alternate was already exact-chat, credential, policy and synthetic-qualified by its adapter.
+    if let Some(id)=alternate{remaining.push(Model{provider:Provider::OpenRouter,id,tasks:&[Task::Text],qualified:true,available:true,privacy_approved:true,max_cost_micros:Some(0),latency_ms:u64::MAX});}
+    while let Some(m)=crate::cost_router::route(Task::Text,&remaining,budget,false){let id=m.id.to_owned();ordered.push(id.clone());remaining.retain(|v|v.id!=id.as_str());}
+    Ok(ordered)
+}
 pub fn model_status(st:&crate::store::Store)->Value{let v=selected(st).unwrap_or(Value::Null);json!({"configured_text":model_name("GEMINI_MODEL",None),"text":v["text"],"text_attempt_models":text_attempt_models(st).ok(),"media":v["media"],"learning":v["learning"],"voice_reasoning":v["reasoning"],"voice_search":v["search"],"live":v["live"],"embedding":"gemini-embedding-2","text_request_timeout_ms":12000,"configuration_only":true,"decisions":crate::gemini_decisions::status()})}
 pub fn model_settings(st:&crate::store::Store)->Result<Value>{
     let config=selected(st)?;let catalog=st.dash_setting("gemini_model_catalog")?;
@@ -148,14 +168,14 @@ pub fn model_settings(st:&crate::store::Store)->Result<Value>{
 }
 pub async fn refresh_model_catalog(st:&crate::store::Store)->Result<Value>{
     use anyhow::{Context,ensure};
-    let key=std::env::var("GEMINI_API_KEY").context("provider_auth")?;let client=client()?;
+    let key=crate::credentials::var("GEMINI_API_KEY").context("provider_auth")?;let client=client()?;
     let mut token=String::new();let mut result=Vec::new();
     for _ in 0..5{
-        st.provider_reserve("model_catalog",1)?;
+        let attempt=st.provider_reserve_tracked("model_catalog",1)?;
         let mut request=client.get("https://generativelanguage.googleapis.com/v1beta/models").header("x-goog-api-key",&key).query(&[("pageSize","100")]).timeout(Duration::from_secs(8));
         if !token.is_empty(){request=request.query(&[("pageToken",&token)]);}
         let started=std::time::Instant::now();let response=async{bounded_json(request.send().await.map_err(|e|anyhow::anyhow!(request_reason(&e)))?).await}.await;
-        crate::provider_budget::record(st,"catalog","model_catalog",response.as_ref().ok(),started.elapsed().as_millis() as u64);let v=response?;
+        crate::provider_budget::record(st,"catalog","model_catalog",response.as_ref().ok(),started.elapsed().as_millis() as u64);crate::cost_ledger::reconcile(st,attempt.as_deref(),None)?;let v=response?;
         for entry in v["models"].as_array().into_iter().flatten(){
             let Some(name)=entry["name"].as_str().and_then(safe_model_name)else{continue};
             let methods=entry["supportedGenerationMethods"].as_array();let text=methods.is_some_and(|a|a.iter().any(|v|v=="generateContent"))&&TEXT_MODELS.contains(&name);
@@ -169,31 +189,40 @@ pub async fn refresh_model_catalog(st:&crate::store::Store)->Result<Value>{
 }
 async fn probe_text(st:&crate::store::Store,role:&str,model:&str,kind:&str)->Result<Value>{
     use anyhow::{Context,ensure};
-    let key=std::env::var("GEMINI_API_KEY").context("provider_auth")?;
+    let key=crate::credentials::var("GEMINI_API_KEY").context("provider_auth")?;
     let structured=matches!(role,"text"|"fallback");
     let mut cfg=generation_config(model,structured);cfg["maxOutputTokens"]=json!(1024);
     let prompt=if structured{"Return exactly a valid decision object: decision reply, reply OK, reason in_scope."}else{"Reply only OK."};
     let mut body=json!({"contents":[{"parts":[{"text":prompt}]}],"generationConfig":cfg});
     if role=="search"{body["tools"]=json!([{"googleSearch":{}}]);body["contents"][0]["parts"][0]["text"]=json!("Use Google Search to identify the official European Space Agency website. Return a short answer with grounding.");}
-    st.provider_reserve(kind,1)?;let started=std::time::Instant::now();
+    let attempt=st.provider_reserve_model(kind,Some(model),1)?;let started=std::time::Instant::now();
     let response=async{bounded_json(client()?.post(format!("https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent")).header("x-goog-api-key",key).timeout(Duration::from_secs(12)).json(&body).send().await.map_err(|e|anyhow::anyhow!(request_reason(&e)))?).await}.await;
-    crate::provider_budget::record(st,model,kind,response.as_ref().ok(),started.elapsed().as_millis() as u64);let v=response?;let t=candidate_text(&v)?;
+    crate::provider_budget::record(st,model,kind,response.as_ref().ok(),started.elapsed().as_millis() as u64);crate::cost_ledger::reconcile(st,attempt.as_deref(),None)?;let v=response?;let t=candidate_text(&v)?;
     if structured{let d:Value=serde_json::from_str(&t).context("provider_invalid_json")?;ensure!(d["decision"]=="reply"&&d["reply"]=="OK"&&d["reason"]=="in_scope","provider_invalid_decision");}
     else if role=="search"{ensure!(v["candidates"][0]["groundingMetadata"]["groundingChunks"].as_array().is_some_and(|a|!a.is_empty()),"provider_grounding_missing");}
     else{ensure!(t.trim().trim_end_matches('.')=="OK","provider_invalid_decision");}
     Ok(json!({"model":model,"role":role,"ok":true,"latency_ms":started.elapsed().as_millis() as u64,"at":chrono::Utc::now().timestamp(),"synthetic":true}))
 }
 
+pub(crate) fn guardian_probe_models(st:&crate::store::Store)->Result<Vec<String>>{
+    let mut models=text_attempt_models(st)?;
+    for role in ["media","learning","reasoning","search"]{
+        let model=selected_model(st,role)?;
+        if !models.contains(&model){models.push(model);}
+    }
+    Ok(models)
+}
 pub async fn guardian_probe(st:&crate::store::Store,model:&str)->Result<Value>{
     use anyhow::ensure;
     if model==crate::gemini_decisions::MODEL{return crate::gemini_decisions::recovery_probe(st).await}
-    ensure!(text_attempt_models(st)?.iter().any(|m|m==model),"provider_configuration");
+    if model==crate::semantic::MODEL{return crate::semantic::guardian_probe(st).await}
+    ensure!(guardian_probe_models(st)?.iter().any(|m|m==model),"provider_configuration");
     let permit=super::provider_circuit::Permit::acquire_recovery(model)?;
     let result=probe_text(st,"text",model,"guardian_provider_probe").await;
     permit.finish(match &result{Ok(_)=>super::provider_circuit::Outcome::Success,Err(e)=>super::provider_circuit::classify(&e.to_string())});
     result
 }
-pub async fn test_selection(st:&crate::store::Store,role:&str,model:&str)->Result<Value>{
+async fn test_selection_inner(st:&crate::store::Store,role:&str,model:&str)->Result<Value>{
     use anyhow::ensure;ensure!(ROLES.contains(&role)&&compatible(role,model),"model_selection_invalid");
     if role=="live"{
         let mut cfg=st.voice_config()?;cfg["live_model"]=json!(model);
@@ -203,12 +232,17 @@ pub async fn test_selection(st:&crate::store::Store,role:&str,model:&str)->Resul
     let result=probe_text(st,role,model,"model_selection_probe").await;
     Ok(result.unwrap_or_else(|e|{let s=e.to_string();let reason=match s.as_str(){"provider_auth"|"provider_configuration"|"provider_timeout"|"provider_transport"|"provider_invalid_json"|"provider_invalid_decision"|"provider_empty_output"|"provider_output_limit"|"provider_rate_limit"|"provider_unavailable"|"provider_safety_block"|"provider_grounding_missing"=>s,_=>"provider_probe_failed".into()};json!({"model":model,"role":role,"ok":false,"reason":reason,"at":chrono::Utc::now().timestamp(),"synthetic":true})}))
 }
+pub async fn test_selection(st:&crate::store::Store,role:&str,model:&str)->Result<Value>{
+ let revision=crate::credentials::revision("GEMINI_API_KEY");let mut result=test_selection_inner(st,role,model).await?;anyhow::ensure!(revision==crate::credentials::revision("GEMINI_API_KEY"),"provider_credentials_changed");result["credential_revision"]=json!(revision);
+ let _guard=SAVE_LOCK.lock().await;let mut history=st.dash_setting("gemini_model_tests")?;if !history.is_object(){history=json!({});}history[role]=result.clone();st.dash_save("gemini_model_tests",&history)?;Ok(result)
+}
 static SAVE_LOCK:tokio::sync::Mutex<()>=tokio::sync::Mutex::const_new(());
 pub async fn save_selection(st:&crate::store::Store,changes:&Value)->Result<Value>{
     let _guard=SAVE_LOCK.lock().await;let before=selected(st)?;let next=merge_settings(before.clone(),changes)?;
     let roles=ROLES.into_iter().filter(|r|before[*r]!=next[*r]).collect::<Vec<_>>();
-    let tests=futures_util::future::join_all(roles.iter().map(|r|test_selection(st,r,next[*r].as_str().unwrap_or("")))).await;
-    let results=tests.into_iter().collect::<Result<Vec<_>>>()?;
+    let revision=crate::credentials::revision("GEMINI_API_KEY");
+    let tests=futures_util::future::join_all(roles.iter().map(|r|test_selection_inner(st,r,next[*r].as_str().unwrap_or("")))).await;
+    let mut results=tests.into_iter().collect::<Result<Vec<_>>>()?;anyhow::ensure!(revision==crate::credentials::revision("GEMINI_API_KEY"),"provider_credentials_changed");for v in &mut results{v["credential_revision"]=json!(revision);}
     let mut history=st.dash_setting("gemini_model_tests")?;if !history.is_object(){history=json!({});}
     for v in &results{if let Some(r)=v["role"].as_str(){history[r]=v.clone();}}
     st.dash_save("gemini_model_tests",&history)?;
@@ -223,7 +257,7 @@ pub async fn save_selection(st:&crate::store::Store,changes:&Value)->Result<Valu
     assert_eq!(text_model(&st).unwrap(),"gemini-3.6-flash");assert_eq!(selected_model(&st,"media").unwrap(),"gemini-3.5-flash-lite");
     assert!(merge_settings(current.clone(),&json!({"text":"gemini-3.8-flash"})).is_err());assert!(merge_settings(current.clone(),&json!({"text":"gemini-3.8-live"})).is_err());assert!(merge_settings(current,&json!({"embedding":"gemini-3.8-flash"})).is_err());
 }}
-pub fn text_retryable(reason:&str)->bool{retryable(reason)||matches!(reason,"provider_configuration"|"provider_circuit_open")}
+pub fn text_retryable(reason:&str)->bool{retryable(reason)||matches!(reason,"provider_configuration"|"provider_circuit_open"|"provider_free_cost_unverified"|"provider_model_mismatch"|"provider_credentials_changed")}
 pub fn request_reason(e:&reqwest::Error)->&'static str{if e.is_timeout(){"provider_timeout"}else{"provider_transport"}}
 #[cfg(test)]mod migration_tests{use super::*;#[test]fn retired_ids_and_thinking_are_migrated(){assert_eq!(migrate_model("gemini-2.5-flash"),"gemini-3.5-flash-lite");assert_eq!(migrate_model("gemini-2.5-pro"),"gemini-3.8-flash");assert_eq!(generation_config("gemini-3.5-flash-lite",true)["thinkingConfig"]["thinkingLevel"],"MINIMAL");assert_eq!(generation_config("gemini-3.8-flash",true)["thinkingConfig"]["thinkingLevel"],"LOW");assert!(!text_retryable("provider_auth"));assert!(!text_retryable("provider_safety_block"));}}
 #[cfg(test)]mod model_status_tests{use super::*;#[test]fn only_model_identifiers_are_exposed(){assert_eq!(safe_model_name("models/gemini-2.5-flash"),Some("gemini-2.5-flash"));assert_eq!(safe_model_name("not a model"),None);assert_eq!(safe_model_name("gemini-test?secret=fixture"),None);}}

@@ -40,7 +40,11 @@ pub(crate) fn normalize(c:&mut SqliteConnection,k:&str,data:&mut Value)->Result<
             ensure!(data["confirmed_by_user"].is_boolean(),"invalid confirmation");
             if data["shareable"].is_null(){data["shareable"]=json!(false);}
             ensure!(data["shareable"].is_boolean(),"invalid sharing scope");
-            if data["shareable"]==true{
+            if data["shareable"]!=true{data["owner_global"]=json!(false);}
+            if data["owner_global"]==true{
+                ensure!(k=="memory"&&data["confirmed_by_user"]==true&&owner_global_eligible(data),"only explicitly confirmed owner facts can be global");
+                data["allowed_chat_jids"]=json!([]);
+            }else if data["shareable"]==true{
                 ensure!(data["confirmed_by_user"]==true,"sharing requires explicit confirmation");
                 let allowed=data["allowed_chat_jids"].as_array().context("specific share destinations required")?;
                 ensure!(!allowed.is_empty()&&allowed.len()<=50,"invalid sharing scope");
@@ -52,7 +56,9 @@ pub(crate) fn normalize(c:&mut SqliteConnection,k:&str,data:&mut Value)->Result<
             for f in ["valid_from","valid_until"]{if !data[f].is_null(){timestamp(&data[f])?;}}
             if !data["valid_from"].is_null()&&!data["valid_until"].is_null(){ensure!(timestamp(&data["valid_from"])?<timestamp(&data["valid_until"])?,"invalid validity");}
         }
-        "work"=>{strarg(data,"title",512)?;ensure!(matches!(data["owner"].as_str(),Some("me"|"them")),"owner required");ensure!(matches!(data["state"].as_str(),Some("open"|"waiting"|"done"|"skip"|"snoozed"|"proposed")),"invalid work state");for f in ["due_at","remind_at"]{if !data[f].is_null(){timestamp(&data[f])?;}}}
+        "work"=>{strarg(data,"title",512)?;ensure!(matches!(data["owner"].as_str(),Some("me"|"them")),"owner required");ensure!(matches!(data["state"].as_str(),Some("open"|"waiting"|"done"|"skip"|"snoozed"|"proposed")),"invalid work state");for f in ["due_at","remind_at"]{if !data[f].is_null(){timestamp(&data[f])?;}}
+            if !data["project_id"].is_null(){let id=strarg(data,"project_id",128)?;let project=get(c,"project",id)?.context("project not found")?.value()?;ensure!(chat.is_empty()||project["data"]["chat_jids"].as_array().is_some_and(|rows|rows.iter().any(|v|v==chat.as_str())),"work chat outside project");}
+        }
         "project"=>{strarg(data,"name",512)?;let ids=data["chat_jids"].as_array().context("project chat list required")?;ensure!(ids.len()<=50,"chat limit");data["chat_jids"]=json!(ids.iter().map(|v|exact_jid(v.as_str().context("invalid chat")?)).collect::<Result<Vec<_>>>()?);}
         "meeting"=>{strarg(data,"title",512)?;ensure!(timestamp(&data["start"])?<timestamp(&data["end"])?,"invalid meeting interval");strarg(data,"state",64)?;}
         "policy"=>{ensure!(!chat.is_empty(),"policy chat required");ensure!(matches!(data["mode"].as_str(),Some("on_request"|"draft"|"automatic")),"invalid mode");if data["mode"]=="automatic"{ensure!(data["confirmed_by_user"]==true&&!chat.ends_with("@g.us"),"explicit owner confirmation required");strarg(data,"scope",2000)?;}}
@@ -62,6 +68,12 @@ pub(crate) fn normalize(c:&mut SqliteConnection,k:&str,data:&mut Value)->Result<
     Ok(chat)
 }
 // Resolve a display label locally; identity never inherits another chat's grants.
+pub(crate) fn owner_global_eligible(d:&Value)->bool{
+    d["subject"]=="owner"&&!d["chat_jid"].as_str().is_some_and(crate::autopilot::group_chat)&&d["source_invalidated"]!=true&&d["status"]=="active"
+      &&d["text"].as_str().is_some_and(|t|!crate::memory_backfill::secret_hint(t))
+      &&d["sources"].as_array().is_none_or(|rows|rows.iter().all(|v|v["speaker"]=="owner"))
+      &&!matches!(d["category"].as_str(),Some("shared_language"|"communication_pattern"))
+}
 pub(crate) fn memory_mentions_agent(text:&str)->bool{
     text.split(|c:char|!c.is_alphanumeric()).any(|w|w.eq_ignore_ascii_case("bea"))
 }
@@ -89,14 +101,14 @@ impl Store{
         ensure!((0..=10000).contains(&page),"invalid memory page");
         let mut c=self.read()?;
         let rows=sql_query(format!("{SELECT} WHERE kind IN ('memory','correction')
-          AND (? IS NULL OR chat=?) AND (? IS NULL OR instr(lower(payload),lower(?))>0 OR EXISTS(SELECT 1 FROM chat_names n WHERE n.jid=records.chat AND instr(lower(n.name),lower(?))>0) OR EXISTS(SELECT 1 FROM saved_contacts n WHERE n.jid=records.chat AND instr(lower(n.name),lower(?))>0))
+          AND (? IS NULL OR chat=?) AND (? IS NULL OR instr(lower(payload),lower(?))>0 OR EXISTS(SELECT 1 FROM chat_names n WHERE n.jid=records.chat AND instr(lower(n.name),lower(?))>0) OR EXISTS(SELECT 1 FROM saved_contacts n WHERE n.jid=records.chat AND instr(lower(n.name),lower(?))>0) OR EXISTS(SELECT 1 FROM group_directory g WHERE g.jid=records.chat AND instr(lower(g.subject),lower(?))>0))
           AND (? IS NULL OR (CASE WHEN chat='' OR json_extract(payload,'$.subject')='owner' THEN '' ELSE chat END)=?)
           AND (?='all' OR (json_extract(payload,'$.status')='active' AND
               ((?='pending' AND json_extract(payload,'$.confirmed_by_user')=0) OR
                (?='confirmed' AND json_extract(payload,'$.confirmed_by_user')=1))))
           ORDER BY CASE WHEN json_extract(payload,'$.confirmed_by_user')=0 AND json_extract(payload,'$.status')='active' THEN 0 ELSE 1 END,updated_ms DESC,id LIMIT 31 OFFSET ?"))
           .bind::<Nullable<Text>,_>(chat).bind::<Nullable<Text>,_>(chat)
-          .bind::<Nullable<Text>,_>(q).bind::<Nullable<Text>,_>(q).bind::<Nullable<Text>,_>(q).bind::<Nullable<Text>,_>(q)
+          .bind::<Nullable<Text>,_>(q).bind::<Nullable<Text>,_>(q).bind::<Nullable<Text>,_>(q).bind::<Nullable<Text>,_>(q).bind::<Nullable<Text>,_>(q)
           .bind::<Nullable<Text>,_>(group).bind::<Nullable<Text>,_>(group)
           .bind::<Text,_>(filter).bind::<Text,_>(filter).bind::<Text,_>(filter)
           .bind::<BigInt,_>(page*30).load::<Record>(&mut *c)?;
@@ -107,6 +119,10 @@ impl Store{
         for record in &mut records{
             let Some(j)=record["chat_jid"].as_str().map(str::to_owned)else{continue};
             record["contact_name"]=json!(self.memory_contact_name(&j)?);
+            if crate::autopilot::group_chat(&j){
+                let p=self.policy(&j)?;
+                record["group_memory_use_permitted"]=json!(p["confirmed_by_user"]==true&&p["learn_memory"]==true);
+            }
             if record["data"]["status"]!="active"{continue}
             let Some(text)=record["data"]["text"].as_str()else{continue};
             let key=crate::memory_consolidation::normalized(text);if key.is_empty(){continue}
@@ -127,10 +143,10 @@ impl Store{
           SUM(CASE WHEN json_extract(payload,'$.status')='active' AND json_extract(payload,'$.confirmed_by_user')=0 THEN 1 ELSE 0 END) AS pending,
           SUM(CASE WHEN json_extract(payload,'$.status')='active' AND json_extract(payload,'$.confirmed_by_user')=1 THEN 1 ELSE 0 END) AS confirmed,
           COUNT(*) AS total,MAX(updated_ms) AS updated_ms FROM records WHERE kind IN ('memory','correction')
-          AND (? IS NULL OR instr(lower(payload),lower(?))>0 OR EXISTS(SELECT 1 FROM saved_contacts n WHERE n.jid=records.chat AND instr(lower(n.name),lower(?))>0) OR EXISTS(SELECT 1 FROM chat_names n WHERE n.jid=records.chat AND instr(lower(n.name),lower(?))>0))
+          AND (? IS NULL OR instr(lower(payload),lower(?))>0 OR EXISTS(SELECT 1 FROM saved_contacts n WHERE n.jid=records.chat AND instr(lower(n.name),lower(?))>0) OR EXISTS(SELECT 1 FROM chat_names n WHERE n.jid=records.chat AND instr(lower(n.name),lower(?))>0) OR EXISTS(SELECT 1 FROM group_directory g WHERE g.jid=records.chat AND instr(lower(g.subject),lower(?))>0))
           GROUP BY group_key HAVING ?='all' OR (?='pending' AND pending>0) OR (?='confirmed' AND confirmed>0)
           ORDER BY CASE WHEN group_key='' THEN 0 ELSE 1 END,pending DESC,updated_ms DESC,group_key LIMIT 31 OFFSET ?")
-          .bind::<Nullable<Text>,_>(q).bind::<Nullable<Text>,_>(q).bind::<Nullable<Text>,_>(q).bind::<Nullable<Text>,_>(q)
+          .bind::<Nullable<Text>,_>(q).bind::<Nullable<Text>,_>(q).bind::<Nullable<Text>,_>(q).bind::<Nullable<Text>,_>(q).bind::<Nullable<Text>,_>(q)
           .bind::<Text,_>(filter).bind::<Text,_>(filter).bind::<Text,_>(filter).bind::<BigInt,_>(page*30).load::<GroupRow>(&mut *c)?;
         drop(c);
         let more=rows.len()>30;
@@ -166,6 +182,15 @@ impl Store{
         let mut out=Vec::new();for row in rows.iter(){let v=row.value()?;if current(&v){out.push(v)}}
         Ok(out)
     }
+    // Only the reply path uses this union; owner searches and same-chat
+    // learning retain their original scope. Global facts never import a chat.
+    pub(crate) fn recipient_memory_candidates(&self,chat:&str)->Result<Vec<Value>>{
+        let mut rows=self.memory_candidates(Some(chat))?;
+        let mut c=self.read()?;
+        let globals=sql_query(format!("{SELECT} WHERE kind='memory' AND chat<>? AND json_extract(payload,'$.subject')='owner' AND json_extract(payload,'$.owner_global')=1 AND json_extract(payload,'$.shareable')=1 AND json_extract(payload,'$.confirmed_by_user')=1 AND json_extract(payload,'$.status')='active' ORDER BY updated_ms DESC,id LIMIT 2001")).bind::<Text,_>(chat).load::<Record>(&mut *c)?;
+        for row in globals{let v=row.value()?;if current(&v)&&owner_global_eligible(&v["data"]){rows.push(v)}}
+        Ok(rows)
+    }
     pub(crate) fn save_record(&self,k:&str,id:Option<&str>,changes:Value)->Result<Value>{
         self.save_record_checked(k,id,changes,None)
     }
@@ -181,13 +206,19 @@ impl Store{
             // A change to meaning, provenance, validity or exact-chat identity
             // invalidates inherited confirmation and recipient grants.
             let revised=matches!(k,"memory"|"correction")&&data.get("text").is_some()&&
-                ["text","chat_jid","source_message_id","sources","profile_section","valid_from","valid_until"].iter().any(|key|fields.get(*key).is_some_and(|v|v!=&data[*key]));
-            if revised{data["confirmed_by_user"]=json!(false);data["shareable"]=json!(false);data["allowed_chat_jids"]=json!([]);}
+                ["text","chat_jid","source_message_id","sources","profile_section","valid_from","valid_until","subject","category"].iter().any(|key|fields.get(*key).is_some_and(|v|v!=&data[*key]));
+            if revised{data["confirmed_by_user"]=json!(false);data["shareable"]=json!(false);data["owner_global"]=json!(false);data["allowed_chat_jids"]=json!([]);}
             for (key,value) in fields{data[key]=value.clone();}
             // Confirmation may be explicit in this edit, but disclosure of
             // revised evidence requires a separate recipient grant.
-            if revised{data["shareable"]=json!(false);data["allowed_chat_jids"]=json!([]);}
+            if revised{data["shareable"]=json!(false);data["owner_global"]=json!(false);data["allowed_chat_jids"]=json!([]);}
             let j=normalize(c,k,&mut data)?;
+            if k=="project"{let chats=data["chat_jids"].as_array().context("project chat list required")?;let linked=sql_query("SELECT kind,id,chat,payload,updated_ms FROM records WHERE kind='work' AND json_valid(payload) AND json_extract(payload,'$.project_id')=? AND chat<>''").bind::<Text,_>(&id).load::<Record>(c)?;ensure!(linked.iter().all(|w|chats.iter().any(|v|v==w.chat.as_str())),"unlink project work before removing chat");}
+            if matches!(k,"memory"|"correction")&&crate::autopilot::group_chat(&j)&&data["shareable"]==true{
+                let p=crate::assistant::policy(c,&j)?;
+                ensure!(p["confirmed_by_user"]==true&&p["learn_memory"]==true,"group memory permission required");
+                ensure!(data["owner_global"]!=true&&data["allowed_chat_jids"]==json!([j]),"group memory exact scope required");
+            }
             let payload=data.to_string();let t=now();
             let row=sql_query("INSERT INTO records(kind,id,chat,payload,updated_ms) VALUES(?,?,?,?,?) ON CONFLICT(kind,id) DO UPDATE SET chat=excluded.chat,payload=excluded.payload,updated_ms=excluded.updated_ms RETURNING kind,id,chat,payload,updated_ms")
                 .bind::<Text,_>(k).bind::<Text,_>(&id).bind::<Text,_>(&j).bind::<Text,_>(&payload).bind::<BigInt,_>(t).get_result::<Record>(c)?;
@@ -234,7 +265,11 @@ impl Store{
     // Explicit owner grant for the existing exact-chat record only. This does
     // not reassign the source, approve an edit, or authorize an alias.
     pub(crate) fn memory_grant(&self,k:&str,id:&str,expected:&Value,permit:bool)->Result<Value>{
-        ensure!(matches!(k,"memory"|"correction"),"invalid memory kind");
+        self.memory_scope(k,id,expected,if permit{"chat"}else{"private"})
+    }
+    pub(crate) fn memory_scope(&self,k:&str,id:&str,expected:&Value,scope:&str)->Result<Value>{
+        ensure!(matches!(k,"memory"|"correction")&&matches!(scope,"private"|"chat"|"global"),"invalid memory scope");
+        let permit=scope!="private";
         let mut c=self.0.lock()?;
         c.transaction::<Value,anyhow::Error,_>(|c|{
             let row=get(c,k,id)?.context("record missing")?;
@@ -242,7 +277,9 @@ impl Store{
             ensure!(old["data"]==*expected,"memory_revision_conflict");
             let mut data=old["data"].clone();
             let chat=row.chat.clone();
-            if permit{
+            if scope=="global"{
+                ensure!(!crate::autopilot::group_chat(&chat)&&k=="memory"&&current(&old)&&owner_global_eligible(&data),"only confirmed owner facts can be global");
+            }else if permit{
                 ensure!(current(&old)&&(crate::autopilot::private_chat(&chat)||crate::autopilot::group_chat(&chat)),"confirmed exact-chat memory required");
                 if crate::autopilot::group_chat(&chat){
                     let p=crate::assistant::policy(c,&chat)?;
@@ -250,20 +287,23 @@ impl Store{
                 }
             }
             data["shareable"]=json!(permit);
-            data["allowed_chat_jids"]=if permit{json!([chat])}else{json!([])};
+            data["owner_global"]=json!(scope=="global");
+            data["allowed_chat_jids"]=if scope=="chat"{json!([chat])}else{json!([])};
             normalize(c,k,&mut data)?;
             let payload=data.to_string();let t=now();
             let saved=sql_query("UPDATE records SET payload=?,updated_ms=? WHERE kind=? AND id=? RETURNING kind,id,chat,payload,updated_ms").bind::<Text,_>(&payload).bind::<BigInt,_>(t).bind::<Text,_>(k).bind::<Text,_>(id).get_result::<Record>(c)?;
             sql_query("INSERT INTO record_versions(kind,id,payload,created_ms) VALUES(?,?,?,?)").bind::<Text,_>(k).bind::<Text,_>(id).bind::<Text,_>(&payload).bind::<BigInt,_>(t).execute(c)?;
             // Text is unchanged. Keep the existing vector; current grant is
             // rechecked independently before any model use or dispatch.
-            audit(c,k,id,if permit{"recipient_granted"}else{"recipient_revoked"})?;
+            audit(c,k,id,match scope{"global"=>"owner_global_granted","chat"=>"recipient_granted",_=>"recipient_revoked"})?;
             saved.value()
         })
     }
-    fn forget_record(&self,k:&str,id:&str)->Result<Value>{
+    fn forget_record(&self,k:&str,id:&str)->Result<Value>{self.forget_record_checked(k,id,None)}
+    pub(crate) fn forget_record_checked(&self,k:&str,id:&str,revision:Option<&str>)->Result<Value>{
         let mut c=self.0.lock().map_err(|_|anyhow::anyhow!("store unavailable"))?;
         c.transaction::<Value,anyhow::Error,_>(|c|{
+            if let Some(expected)=revision{ensure!(matches!(k,"memory"|"correction"),"invalid forget scope");let r=get(c,k,id)?.context("record missing")?.value()?;ensure!(crate::store::fingerprint("memory_forget",&r)==expected,"memory_revision_conflict");}
             let n=sql_query("DELETE FROM records WHERE kind=? AND id=?").bind::<Text,_>(k).bind::<Text,_>(id).execute(c)?;
             sql_query("DELETE FROM record_versions WHERE kind=? AND id=?").bind::<Text,_>(k).bind::<Text,_>(id).execute(c)?;
             sql_query("DELETE FROM memory_vectors WHERE kind=? AND id=?").bind::<Text,_>(k).bind::<Text,_>(id).execute(c)?;
@@ -326,6 +366,7 @@ pub async fn invoke(s:Arc<App>,n:&str,a:Value)->Result<Value>{
                 }
                 return Ok(booked)
             }
+            ensure!(a["data"]["owner_global"]!=true,"global owner scope requires explicit dashboard review");
             st.save_record(k,a["record_id"].as_str(),a["data"].clone())
         }
         "copilot_forget"=>{let k=kind(strarg(&a,"kind",32)?)?;let id=strarg(&a,"record_id",128)?;if k=="sticker"{st.forget_sticker(id)}else{st.forget_record(k,id)}},
@@ -348,8 +389,9 @@ pub async fn invoke(s:Arc<App>,n:&str,a:Value)->Result<Value>{
         }
         "project_context"=>{
             let r=st.record("project",strarg(&a,"project_id",128)?)?;let mut conversations=Vec::new();let mut work=Vec::new();
-            for j in r["data"]["chat_jids"].as_array().into_iter().flatten().take(20){if let Some(j)=j.as_str(){conversations.push(json!({"chat_jid":j,"messages":st.query_messages(serde_json::from_value(json!({"chat_jid":j,"limit":5}))?)?}));work.extend(st.records("work",None,Some(j),20)?.into_iter().filter(|v|matches!(v["data"]["state"].as_str(),Some("open"|"waiting"|"snoozed"))));}}
-            Ok(json!({"project":r,"conversations":conversations,"open_work":work,"internal_only":true,"history_complete":false}))
+            for j in r["data"]["chat_jids"].as_array().into_iter().flatten().take(20){if let Some(j)=j.as_str(){conversations.push(json!({"chat_jid":j,"messages":st.query_messages(serde_json::from_value(json!({"chat_jid":j,"limit":5}))?)?}));work.extend(st.records("work",None,Some(j),20)?.into_iter().filter(|v|v["data"]["project_id"]==r["record_id"]&&matches!(v["data"]["state"].as_str(),Some("open"|"waiting"|"snoozed"))));}}
+            let coordination=crate::coordination::snapshot(st,&r,chrono::Utc::now().timestamp_millis())?;
+            Ok(json!({"project":r,"conversations":conversations,"open_work":work,"coordination":coordination,"internal_only":true,"history_complete":false}))
         }
         "copilot_activity"=>{if a["analytics"].is_object(){return st.conversation_analytics(&a["analytics"])}st.activity(limit(&a,50,200)?)},
         "meeting_export"=>meeting(&st.record("meeting",strarg(&a,"meeting_id",128)?)?),
@@ -418,3 +460,22 @@ pub async fn invoke(s:Arc<App>,n:&str,a:Value)->Result<Value>{
  assert_eq!(contact["records"][0]["contact_name"],"Fixture Alice");
  assert_eq!(st.memory_status().unwrap()["records_total"],3);
 }}
+
+#[cfg(test)]mod global_owner_tests{use super::*;#[test]fn global_owner_scope_is_explicit_and_revocable(){let st=Store::open(std::path::Path::new(":memory:")).unwrap();let chat="123@lid";let other="456@lid";let r=st.save_record("memory",None,json!({"chat_jid":chat,"subject":"owner","text":"Preferisco il jazz","status":"active","confirmed_by_user":true,"shareable":true,"allowed_chat_jids":[chat]})).unwrap();let id=r["record_id"].as_str().unwrap();assert!(!crate::context_engine::shareable(&r,other));let global=st.memory_scope("memory",id,&r["data"],"global").unwrap();assert!(crate::context_engine::shareable(&global,other));assert_eq!(st.recipient_memory_candidates(other).unwrap().len(),1);assert!(st.memory_candidates(Some(other)).unwrap().is_empty());let private=st.memory_scope("memory",id,&global["data"],"private").unwrap();assert!(!crate::context_engine::shareable(&private,other));assert!(st.recipient_memory_candidates(other).unwrap().is_empty());let contact=st.save_record("memory",None,json!({"chat_jid":chat,"subject":"contact","text":"Preferisce il jazz","status":"active","confirmed_by_user":true})).unwrap();assert!(st.memory_scope("memory",contact["record_id"].as_str().unwrap(),&contact["data"],"global").is_err());}}
+
+#[cfg(test)]mod v18_group_review_tests{use super::*;
+ #[test]fn group_review_exact_scope_and_search(){
+  let st=Store::open(std::path::Path::new(":memory:")).unwrap();let chat="123-456@g.us";
+  {let mut c=st.0.lock().unwrap();sql_query("INSERT INTO group_directory(jid,subject) VALUES(?,?)").bind::<Text,_>(chat).bind::<Text,_>("Fixture gruppo").execute(&mut *c).unwrap();}
+  let r=st.save_record("memory",None,json!({"chat_jid":chat,"text":"fixture evidence","subject":"group","confirmed_by_user":false,"shareable":false})).unwrap();
+  let private=st.save_record("memory",None,json!({"chat_jid":"123@lid","text":"fixture private","subject":"contact"})).unwrap();
+  let groups=st.memory_review_groups(Some("Fixture gruppo"),"all",0).unwrap();
+  assert_eq!(groups["groups"].as_array().unwrap().len(),1);assert_eq!(groups["groups"][0]["key"],chat);
+  let page=st.memory_review_group_page(Some("Fixture gruppo"),None,"all",0,Some(chat)).unwrap();
+  assert_eq!(page["records"].as_array().unwrap().len(),1);assert_eq!(page["records"][0]["group_memory_use_permitted"],false);assert_ne!(page["records"][0]["record_id"],private["record_id"]);
+  let id=r["record_id"].as_str().unwrap();
+  assert!(st.save_record_checked("memory",Some(id),json!({"confirmed_by_user":true,"shareable":true,"allowed_chat_jids":[chat]}),Some((r["updated_ms"].as_i64().unwrap(),&r["data"]))).is_err());
+  let confirmed=st.save_record_checked("memory",Some(id),json!({"confirmed_by_user":true,"shareable":false}),Some((r["updated_ms"].as_i64().unwrap(),&r["data"]))).unwrap();assert_eq!(confirmed["data"]["confirmed_by_user"],true);
+  assert!(!owner_global_eligible(&json!({"chat_jid":chat,"subject":"owner","status":"active","text":"fixture"})));
+ }
+}

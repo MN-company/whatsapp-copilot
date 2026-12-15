@@ -81,7 +81,11 @@ pub(crate) fn same_chat_recall(st:&crate::store::Store,chat:&str,ctx:&Value,q:&s
 // Only facts explicitly authorized for the exact recipient are candidates.
 // A verified alias or a private memory never transfers disclosure permission.
 pub(crate) fn shareable(r:&Value,chat:&str)->bool{
-    crate::workspace::current(r)&&r["chat_jid"].as_str()==Some(chat)&&r["data"]["shareable"]==true&&r["data"]["allowed_chat_jids"].as_array().is_some_and(|ids|ids.iter().any(|id|id.as_str()==Some(chat)))
+    if !crate::workspace::current(r)||r["data"]["shareable"]!=true{return false}
+    if r["data"]["owner_global"]==true{
+        return r["kind"]=="memory"&&crate::workspace::owner_global_eligible(&r["data"])&&(crate::autopilot::private_chat(chat)||crate::autopilot::group_chat(chat))
+    }
+    r["chat_jid"].as_str()==Some(chat)&&r["data"]["allowed_chat_jids"].as_array().is_some_and(|ids|ids.iter().any(|id|id.as_str()==Some(chat)))
 }
 fn group_memory_allowed(st:&crate::store::Store,chat:&str)->bool{
     if !crate::autopilot::group_chat(chat){return true}
@@ -96,7 +100,7 @@ pub async fn approved_memory_for_route(s:&crate::App,chat:&str,ctx:&Value)->anyh
 async fn approved_memory_inner(s:&crate::App,chat:&str,ctx:&Value,route:bool)->anyhow::Result<Vec<Value>>{
     let q=query(ctx);if q.trim().is_empty(){return Ok(vec![])}
     if !group_memory_allowed(&s.store,chat){return Ok(vec![])}
-    let candidates=s.store.memory_candidates(Some(chat))?.into_iter().filter(|r|shareable(r,chat)&&r["data"]["text"].as_str().is_some_and(|t|!crate::memory_backfill::credential_hint(t))).collect::<Vec<_>>();
+    let candidates=s.store.recipient_memory_candidates(chat)?.into_iter().filter(|r|shareable(r,chat)&&r["data"]["text"].as_str().is_some_and(|t|!crate::memory_backfill::credential_hint(t))).collect::<Vec<_>>();
     if candidates.is_empty(){return Ok(vec![])}
     let rows=if route&&crate::gemini_decisions::enabled()&&candidates.len()<=8{candidates}else{crate::semantic::rank_cached_subset(s,&q,candidates,4,route).await};
     Ok(rows.into_iter().filter_map(|r|{
@@ -106,7 +110,7 @@ async fn approved_memory_inner(s:&crate::App,chat:&str,ctx:&Value,route:bool)->a
     }).collect())
 }
 pub fn model_facts(rows:&[Value])->Vec<Value>{
-    rows.iter().filter_map(|r|{let t=r["data"]["text"].as_str()?;if crate::memory_backfill::credential_hint(t){return None}Some(json!({"text":clip(t,500),"source":"owner_confirmed_recipient_grant"}))}).collect()
+    rows.iter().filter_map(|r|{let t=r["data"]["text"].as_str()?;if crate::memory_backfill::credential_hint(t){return None}Some(json!({"text":clip(t,500),"source":if r["data"]["owner_global"]==true{"owner_confirmed_global_fact"}else{"owner_confirmed_recipient_grant"}}))}).collect()
 }
 pub fn grants_current(st:&crate::store::Store,chat:&str,rows:&[Value])->bool{
     if !rows.is_empty()&&!group_memory_allowed(st,chat){return false}

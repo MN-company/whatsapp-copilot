@@ -39,6 +39,30 @@ pub(crate) async fn embed(store:&Store,client:&reqwest::Client,key:&str,text:&st
     let v=super::provider_http::budgeted_json(store,MODEL,budget_kind,request).await?;
     normalize(v.pointer("/embedding/values").and_then(Value::as_array).context("missing vector")?.iter().map(|x|x.as_f64().map(|v|v as f32).context("invalid vector")).collect::<Result<Vec<_>>>()?)
 }
+// Synthetic embedding recovery is independent of private message or memory data.
+pub(crate) async fn guardian_probe(st:&Store)->Result<Value>{
+    use crate::provider_circuit::{Permit,Outcome};
+    let permit=Permit::acquire_recovery(MODEL)?;
+    let started=std::time::Instant::now();
+    let result:Result<Value>=async{
+        let key=crate::credentials::var("GEMINI_API_KEY").context("provider_configuration")?;
+        let client=crate::provider_http::client()?;
+        let attempt=st.provider_reserve_model("guardian_provider_probe",Some(MODEL),1).context("provider_budget")?;
+        let received:Result<Value>=async{
+            let response=client.post(format!("https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:embedContent")).header("x-goog-api-key",key).timeout(Duration::from_secs(5)).json(&json!({"model":format!("models/{MODEL}"),"content":{"parts":[{"text":"synthetic health probe: a blue square"}]},"outputDimensionality":DIM})).send().await.map_err(|e|anyhow::anyhow!(crate::provider_http::request_reason(&e)))?;
+            crate::provider_http::bounded_json(response).await
+        }.await;
+        crate::cost_ledger::reconcile(st,attempt.as_deref(),None)?;
+        let v=received?;
+        crate::provider_budget::record(st,MODEL,"guardian_provider_probe",Some(&v),started.elapsed().as_millis() as u64);
+        let values=v.pointer("/embedding/values").and_then(Value::as_array).context("provider_invalid_json")?;
+        let vector=values.iter().map(|x|x.as_f64().map(|v|v as f32).context("provider_invalid_json")).collect::<Result<Vec<_>>>()?;
+        normalize(vector).map_err(|_|anyhow::anyhow!("provider_invalid_json"))?;
+        Ok(json!({"ok":true,"model":MODEL,"synthetic":true}))
+    }.await;
+    permit.finish(match &result{Ok(_)=>Outcome::Success,Err(e)=>crate::provider_circuit::classify(&e.to_string())});
+    result
+}
 // Both memory and sticker search use the identical query prompt and bounded cache.
 static INFLIGHT:std::sync::LazyLock<tokio::sync::Mutex<std::collections::HashMap<String,std::sync::Weak<tokio::sync::Mutex<()>>>>>=std::sync::LazyLock::new(||tokio::sync::Mutex::new(std::collections::HashMap::new()));
 async fn cached(k:&str)->Option<Vec<f32>>{let mut c=QUERY_CACHE.lock().await;c.retain(|(_,t,_)|t.elapsed()<Duration::from_secs(3600));c.iter().find(|(key,_,_)|key==k).map(|(_,_,v)|v.clone())}
@@ -119,7 +143,7 @@ fn retain_best(ranked:&mut Vec<(f32,Value)>,score:f32,row:Value,capacity:usize){
 pub(crate) async fn rank_cached_subset(s:&App,q:&str,rows:Vec<Value>,limit:usize,prefer_local:bool)->Vec<Value>{
     let mut rows=rows;rows.truncate(2000);
     let lexical=lexical_rank(q,rows.clone(),limit.saturating_mul(3).min(120));
-    if std::env::var("V12_ENABLE_SEMANTIC").as_deref()!=Ok("1"){return fuse(&lexical,vec![],limit)}
+    if std::env::var("V12_ENABLE_SEMANTIC").as_deref()!=Ok("1")||crate::free_provider::free_only_for(&s.store).unwrap_or(true){return fuse(&lexical,vec![],limit)}
     if prefer_local&&std::env::var("V17_SELECTIVE_LEXICAL").as_deref()==Ok("1")&&crate::gemini_decisions::enabled()&&lexical.len()>=limit&&lexical[0]["lexical_score"].as_f64().unwrap_or(0.0)>=2.0{return fuse(&lexical,vec![],limit)}
     // A cold index must not spend an embedding request. Check for a usable
     // vector without retaining the entire index in process memory.
@@ -130,7 +154,7 @@ pub(crate) async fn rank_cached_subset(s:&App,q:&str,rows:Vec<Value>,limit:usize
         (rows,has_vector)
     }).await;
     let Ok((rows,true))=scanned else{return fuse(&lexical,vec![],limit)};
-    let (Ok(key),Ok(client))=(std::env::var("GEMINI_API_KEY"),super::provider_http::client())else{return fuse(&lexical,vec![],limit)};
+    let (Ok(key),Ok(client))=(crate::credentials::var("GEMINI_API_KEY"),super::provider_http::client())else{return fuse(&lexical,vec![],limit)};
     let Ok(Ok((query,_)))=tokio::time::timeout(Duration::from_secs(2),query_cached(&s.store,&client,&key,q,"embedding_query")).await else{return fuse(&lexical,vec![],limit)};
     let st=s.store.clone();
     let ranked=tokio::task::spawn_blocking(move||{
@@ -148,8 +172,8 @@ pub(crate) async fn rank_cached_subset(s:&App,q:&str,rows:Vec<Value>,limit:usize
 }
 pub async fn retrieve(s:&App,q:&str,chat:Option<&str>,limit:usize,lexical:Vec<Value>)->(Vec<Value>,Value){
     let fallback=|| (current_results(&s.store,fuse(&lexical,Vec::new(),limit),chat),json!({"mode":"lexical","lexical_ranker":"bm25","semantic_verified":false}));
-    if std::env::var("V12_ENABLE_SEMANTIC").as_deref()!=Ok("1"){return fallback()}
-    let Ok(key)=std::env::var("GEMINI_API_KEY")else{return fallback()};
+    if std::env::var("V12_ENABLE_SEMANTIC").as_deref()!=Ok("1")||crate::free_provider::free_only_for(&s.store).unwrap_or(true){return fallback()}
+    let Ok(key)=crate::credentials::var("GEMINI_API_KEY")else{return fallback()};
     let result=tokio::time::timeout(Duration::from_secs(22),async{
         let mut candidates=s.store.memory_candidates(chat)?;candidates.truncate(2000);
         if candidates.is_empty(){return Ok::<_,anyhow::Error>((Vec::new(),0usize,None))}
@@ -204,7 +228,7 @@ fn row(id:&str,text:&str,chat:&str)->Value{json!({"kind":"memory","record_id":id
 /// The existing semantic opt-in and provider budget remain authoritative.
 async fn index_cycle(s:&App)->Result<crate::guardian::Outcome>{
     use crate::guardian::Outcome;
-    if !s.guardian.maintenance_allowed()||std::env::var("V12_ENABLE_SEMANTIC").as_deref()!=Ok("1")||s.store.pause()?{return Ok(Outcome::Skipped)}
+    if !s.guardian.maintenance_allowed()||std::env::var("V12_ENABLE_SEMANTIC").as_deref()!=Ok("1")||s.store.pause()?||crate::free_provider::free_only_for(&s.store)?{return Ok(Outcome::Skipped)}
     let rows=s.store.memory_candidates(None)?;
     if rows.is_empty(){return Ok(Outcome::Skipped)}
     let mut made=0;
@@ -217,7 +241,7 @@ async fn index_cycle(s:&App)->Result<crate::guardian::Outcome>{
         if s.store.vector(k,id,&hash)?.is_some(){continue}
         let latest=s.store.record(k,id)?;
         if !crate::workspace::current(&latest)||latest["updated_ms"]!=r["updated_ms"]||latest["data"]!=r["data"]{continue}
-        let key=std::env::var("GEMINI_API_KEY").context("embedding provider not configured")?;
+        let key=crate::credentials::var("GEMINI_API_KEY").context("embedding provider not configured")?;
         let client=super::provider_http::client()?;
         let v=embed(&s.store,&client,&key,&text.chars().take(1800).collect::<String>(),false,"embedding_index").await?;
         s.store.save_vector(k,id,&hash,r["updated_ms"].as_i64().unwrap_or(0),&v)?;

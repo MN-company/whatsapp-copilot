@@ -28,6 +28,7 @@ pub(crate) fn mime(name:&str,bytes:&[u8])->(&'static str,MediaType){
 #[derive(Serialize,Deserialize)]
 pub struct Descriptor{kind:String,path:String,key:Vec<u8>,enc:Vec<u8>,sha:Vec<u8>,length:u64,mime:String}
 impl Descriptor{
+    pub(crate) fn self_marker(&self)->String{format!("self-media:{}",self.sha.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join(""))}
     fn from(d:&dyn Downloadable,kind:&str)->Option<Self>{
         let path=d.direct_path()?.to_owned();
         if !path.starts_with('/')||path.starts_with("//")||path.len()>4096{return None}
@@ -308,6 +309,10 @@ async fn send(s:Arc<App>,a:Value,voice:bool)->Result<Value>{
     let task=tokio::spawn(async move{
         let r=tokio::time::timeout(Duration::from_secs(65),async{
             let u=s.client.upload(data,kind,UploadOptions::default()).await?;
+            if crate::organizer::owner_chat(&s.client,&recipient.to_string()){
+                let marker=format!("self-media:{}",u.file_sha256.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join(""));
+                s.store.mark_self_generated(&marker)?;
+            }
             allow_write(&s).map_err(|_|anyhow::anyhow!("writes paused before message"))?;
             let mut msg=wa::Message::default();
             macro_rules! fields {($m:ident)=>{$m.url=Some(u.url.clone());$m.direct_path=Some(u.direct_path.clone());$m.media_key=Some(u.media_key.to_vec().into());$m.file_sha256=Some(u.file_sha256.to_vec().into());$m.file_enc_sha256=Some(u.file_enc_sha256.to_vec().into());$m.file_length=Some(u.file_length);$m.mimetype=Some(mime.into());};}

@@ -41,7 +41,7 @@ static GROUP_REFRESH:tokio::sync::Mutex<i64>=tokio::sync::Mutex::const_new(0);
 #[derive(Debug,PartialEq,Eq)]
 enum GroupRefresh{Verified,Deferred,Failed(&'static str)}
 fn group_refresh_due(now:i64,last_success:i64,last_attempt:i64,force:bool)->bool{
-    (force||last_success<=0||now.saturating_sub(last_success)>=300_000)
+    (force||last_success<=0||now.saturating_sub(last_success)>=900_000)
         &&(last_attempt<=0||now.saturating_sub(last_attempt)>=30_000)
 }
 async fn refresh_groups_checked(client:&whatsapp_rust::Client,store:&Store,force:bool)->GroupRefresh{
@@ -50,7 +50,7 @@ async fn refresh_groups_checked(client:&whatsapp_rust::Client,store:&Store,force
     let Ok(status)=store.group_directory_status()else{return GroupRefresh::Failed("directory_read_failed")};
     if !group_refresh_due(now,status["last_success_ms"].as_i64().unwrap_or(0),*attempt,force){return GroupRefresh::Deferred}
     *attempt=now;
-    let groups=match tokio::time::timeout(std::time::Duration::from_secs(8),client.groups().list_participating()).await{Ok(Ok(groups))=>groups,Ok(Err(_))=>return GroupRefresh::Failed("protocol_error"),Err(_)=>return GroupRefresh::Failed("protocol_timeout")};
+    let groups=match tokio::time::timeout(std::time::Duration::from_secs(20),client.groups().list_participating()).await{Ok(Ok(groups))=>groups,Ok(Err(_))=>return GroupRefresh::Failed("protocol_error"),Err(_)=>return GroupRefresh::Failed("protocol_timeout")};
     let rows=groups.into_iter().map(|g|{let jid=g.id.to_string();(jid,g.subject.unwrap_or_default())}).collect::<Vec<_>>();
     if store.save_group_directory(&rows,chrono::Utc::now().timestamp_millis()).is_err(){return GroupRefresh::Failed("directory_save_failed")}
     crate::events::publish("connection");
@@ -190,7 +190,8 @@ assert_eq!(s.chats(ChatArgs::default(),None).unwrap()[0]["name"],"Test");}
   assert!(!group_refresh_due(now,now-1000,now-1000,true));
   assert!(group_refresh_due(now,now-40_000,now-40_000,true));
   assert!(!group_refresh_due(now,now-40_000,now-40_000,false));
-  assert!(group_refresh_due(now,now-300_000,now-300_000,false));
+  assert!(!group_refresh_due(now,now-300_000,now-300_000,false));
+  assert!(group_refresh_due(now,now-900_000,now-900_000,false));
   assert!(group_refresh_due(now,0,0,false));
  }
 

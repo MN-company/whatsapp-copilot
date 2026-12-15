@@ -1,4 +1,4 @@
-//! Guardian v1: bounded recovery of known local, repeatable maintenance only.
+//! Guardian V17: persistent recovery of known repeatable maintenance operations.
 //! No message, call, calendar mutation, credential change, or database restore.
 //! Worker counters are process-local; incident transitions persist. Stalled workers are reported, not aborted.
 use serde_json::{json, Value};
@@ -6,6 +6,8 @@ use diesel::{Connection,RunQueryDsl,sql_query,QueryableByName,sql_types::{Text,B
 use std::{collections::BTreeMap, sync::{Arc, Mutex, atomic::Ordering}, time::{Duration, Instant}};
 
 const FAST_RETRY: [u64; 3] = [30, 60, 120];
+// Backoff limits request frequency, never the number of recovery attempts.
+fn recovery_delay(attempt:u32,normal:u64)->u64{FAST_RETRY.get(attempt as usize).copied().unwrap_or(300).min(normal.max(1))}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Outcome { Healthy, Failed, Skipped }
@@ -49,7 +51,7 @@ impl Worker {
             Outcome::Failed => { self.failures = self.failures.saturating_add(1); }
         }
         let candidate = if outcome == Outcome::Failed && self.spec.local_retry {
-            self.failures.checked_sub(1).and_then(|i| FAST_RETRY.get(i as usize)).copied()
+            Some(recovery_delay(self.failures.saturating_sub(1),self.spec.normal_secs))
         } else { None };
         let scheduled = enabled && candidate.is_some();
         if scheduled { self.recovery_attempts = self.recovery_attempts.saturating_add(1); }
@@ -71,7 +73,7 @@ impl Worker {
             Some(Outcome::Healthy) => "healthy",
             Some(Outcome::Skipped) if self.failures > 0 => "degraded",
             Some(Outcome::Skipped) => "skipped",
-            Some(Outcome::Failed) if self.failures > FAST_RETRY.len() as u32 && self.spec.local_retry => "retry_budget_exhausted",
+            Some(Outcome::Failed) if self.failures > FAST_RETRY.len() as u32 && self.spec.local_retry => "recovering",
             Some(Outcome::Failed) => "degraded",
         }
     }
@@ -104,17 +106,19 @@ impl Guardian {
         let now = Instant::now();
         let workers = [
             ("runtime", Spec { normal_secs: 30, max_run_secs: 30, local_retry: false }),
+            ("proactive_shadow", Spec { normal_secs: 300, max_run_secs: 60, local_retry: true }),
             ("adaptive_feedback", Spec { normal_secs: 300, max_run_secs: 60, local_retry: true }),
             ("memory_consolidation", Spec { normal_secs: 1800, max_run_secs: 120, local_retry: true }),
             ("memory_backfill", Spec { normal_secs: 900, max_run_secs: 120, local_retry: true }),
             ("learning_queue", Spec { normal_secs: 15, max_run_secs: 90, local_retry: true }),
-            ("group_directory", Spec { normal_secs: 300, max_run_secs: 25, local_retry: true }),
+            ("group_directory", Spec { normal_secs: 900, max_run_secs: 40, local_retry: true }),
             ("style_training", Spec { normal_secs: 1800, max_run_secs: 300, local_retry: true }),
             ("semantic_index", Spec { normal_secs: 300, max_run_secs: 120, local_retry: false }),
-            ("calendar_availability", Spec { normal_secs: 900, max_run_secs: 60, local_retry: false }),
+            ("calendar_availability", Spec { normal_secs: 900, max_run_secs: 60, local_retry: true }),
+            ("icloud_contacts", Spec { normal_secs: 86400, max_run_secs: 120, local_retry: true }),
             ("backup_local", Spec { normal_secs: 3600, max_run_secs: 600, local_retry: true }),
-            // An uncertain external PUT is not eligible for an accelerated retry.
-            ("backup_external", Spec { normal_secs: 3600, max_run_secs: 600, local_retry: false }),
+            // External backup reconciles the alternate slot before any subsequent PUT.
+            ("backup_external", Spec { normal_secs: 21600, max_run_secs: 600, local_retry: true }),
         ].into_iter().map(|(name, spec)| (name, Worker::new(spec, now))).collect();
         Self { recovery_enabled, resource_pressure:std::sync::atomic::AtomicU8::new(0), workers: Mutex::new(workers), runtime: Mutex::new(Value::Null) }
     }
@@ -134,7 +138,7 @@ impl Guardian {
         if let Ok(mut workers) = self.workers.lock() {
             if let Some(worker) = workers.get_mut(name) {
                 let (delay, candidate) = worker.finish(Instant::now(), outcome, self.recovery_enabled);
-                if outcome==Outcome::Healthy{if let Some(seconds)=healthy_delay{worker.next_secs=seconds.clamp(15,worker.spec.normal_secs);}}
+                if outcome==Outcome::Healthy{if let Some(seconds)=healthy_delay{worker.next_secs=seconds.clamp(if name=="memory_backfill"{1}else{15},worker.spec.normal_secs);}}
                 next = worker.next_secs;
                 if outcome == Outcome::Failed {
                     eprintln!("guardian worker={name} result=failed consecutive={} next_secs={delay} eligible_fast_retry={candidate} recovery_enabled={}", worker.failures, self.recovery_enabled);
@@ -151,17 +155,19 @@ impl Guardian {
         let mut entries = serde_json::Map::new();
         for (name, worker) in workers.iter() { entries.insert((*name).to_owned(), worker.snapshot(now)); }
         let needs_attention = workers.values().any(|w| w.failures > 0 || matches!(w.state(now),
-            "degraded" | "stalled" | "heartbeat_overdue" | "retry_budget_exhausted"));
+            "degraded" | "stalled" | "heartbeat_overdue" | "retry_budget_exhausted" | "recovering"));
         let runtime = self.runtime.lock().map(|r|r.clone()).unwrap_or(Value::Null);
         let incomplete = workers.values().any(|w| w.outcome.is_none()) || runtime["startup_grace"]==true;
         json!({
-            "mode": if self.recovery_enabled {"bounded_local_recovery"} else {"observe_only"},
+            "mode": if self.recovery_enabled {"continuous_local_recovery"} else {"observe_only"},
             "scope": "current_process",
             "state": if needs_attention {"needs_attention"} else if incomplete {"checking"} else {"no_observed_fault"},
             "coverage": "runtime_observation_local_recovery_incident_journal_v4",
             "runtime": runtime,
             "workers": entries,
             "uncertain_external_replay": false,
+            "recovery_attempt_limit":null,
+            "supervised_worker_panic_recovery":self.recovery_enabled,
             "stalled_worker_abortion": false,
             "production_ready_verified": false
         })
@@ -198,7 +204,7 @@ fn incident_states(snapshot:&Value)->BTreeMap<String,String>{
             let state=row["state"].as_str().unwrap_or("");
             let failures=row["consecutive_failures"].as_u64().unwrap_or(0);
             let normalized=match state{
-                "stalled"|"heartbeat_overdue"|"retry_budget_exhausted"|"degraded"=>Some("attention"),
+                "stalled"|"heartbeat_overdue"|"retry_budget_exhausted"|"degraded"|"recovering"=>Some("attention"),
                 "healthy" if failures==0=>Some("healthy"),
                 "skipped"=>Some("not_applicable"),
                 "running" if failures>0=>Some("attention"),
@@ -247,11 +253,23 @@ fn journal(st:&crate::store::Store,states:&BTreeMap<String,String>)->anyhow::Res
     let mut c=st.0.lock()?;
     c.transaction::<(),anyhow::Error,_>(|c|{
         for (component,state) in states{
+            // An unobserved/skipped check never clears an outstanding incident.
+            if state=="not_applicable"{continue}
+            #[derive(QueryableByName)]struct PriorState{#[diesel(sql_type=Text)]state:String}
+            let prior=sql_query("SELECT state FROM guardian_incident_state WHERE component=?").bind::<Text,_>(component).load::<PriorState>(c)?.pop();
             let changed=sql_query("INSERT INTO guardian_incident_state(component,state) VALUES(?,?) ON CONFLICT(component) DO UPDATE SET state=excluded.state WHERE state<>excluded.state")
                 .bind::<Text,_>(component).bind::<Text,_>(state).execute(c)?;
             if changed!=0{
+                let at=chrono::Utc::now().timestamp_millis();
                 sql_query("INSERT INTO guardian_incidents(component,state,at_ms) VALUES(?,?,?)").bind::<Text,_>(component).bind::<Text,_>(state)
-                    .bind::<BigInt,_>(chrono::Utc::now().timestamp_millis()).execute(c)?;
+                    .bind::<BigInt,_>(at).execute(c)?;
+                // Use the existing durable Bark outbox. First healthy observations
+                // are silent; only new incidents or positively verified recoveries
+                // become owner notifications, atomically with the incident state.
+                if state=="attention"||(state=="healthy"&&prior.as_ref().is_some_and(|p|p.state=="attention")){
+                    sql_query("INSERT INTO activity(kind,record_id,state,created_ms) VALUES('bark_guardian',?,?,?)")
+                        .bind::<Text,_>(component).bind::<Text,_>(state).bind::<BigInt,_>(at).execute(c)?;
+                }
             }
         }
         sql_query("DELETE FROM guardian_incidents WHERE seq NOT IN (SELECT seq FROM guardian_incidents ORDER BY seq DESC LIMIT 512)").execute(c)?;
@@ -268,21 +286,23 @@ pub(crate) fn journal_status(st:&crate::store::Store)->anyhow::Result<Value>{
 // actually returns. A process panic in the release build is Railway's concern.
 fn restart_delay(enabled:bool,attempt:u32)->Option<Duration>{
     if !enabled{return None}
-    FAST_RETRY.get(attempt as usize).copied().map(Duration::from_secs)
+    Some(Duration::from_secs(recovery_delay(attempt,300)))
 }
 pub(crate) async fn supervise_local<F,Fut>(s:Arc<crate::App>,name:&'static str,mut factory:F)
 where F:FnMut(Arc<crate::App>)->Fut,Fut:std::future::Future<Output=()>{
     let mut consecutive=0u32;
     loop{
         let started=Instant::now();
-        factory(s.clone()).await;
+        // Catch panics in repeatable maintenance tasks; never abort or replay dispatch.
+        use futures_util::FutureExt;
+        let _=std::panic::AssertUnwindSafe(factory(s.clone())).catch_unwind().await;
         if !s.client_running.load(Ordering::Acquire){return}
         let _=s.guardian.finish(name,Outcome::Failed);
         if started.elapsed()>=Duration::from_secs(3600){consecutive=0;}
         let Some(delay)=restart_delay(s.guardian.recovery_enabled,consecutive)else{return};
         tokio::time::sleep(delay).await;
         if !s.client_running.load(Ordering::Acquire){return}
-        consecutive+=1;
+        consecutive=consecutive.saturating_add(1);
         if let Ok(mut workers)=s.guardian.workers.lock(){
             if let Some(w)=workers.get_mut(name){w.supervisor_restarts=w.supervisor_restarts.saturating_add(1);}
         }
@@ -366,8 +386,7 @@ impl FunctionalHealth {
 /// Local observer only: connection loss may mean logout, so no relink or write replay.
 // An active recovery attempt is not a user action. Persist the throttle before any
 // provider request so process restarts cannot repeatedly spend the probe budget.
-const PROBE_INTERVAL_SECS:i64=900;
-const PROBE_DAILY_LIMIT:u64=4;
+const PROBE_INTERVAL_SECS:i64=60;
 fn probe_reservation(previous:&Value,at:i64)->Option<Value>{
     let day=at.div_euclid(86400);
     let count=if previous.is_null(){0}else{
@@ -377,8 +396,7 @@ fn probe_reservation(previous:&Value,at:i64)->Option<Value>{
         if at.checked_sub(last)?<PROBE_INTERVAL_SECS||old_day>day{return None}
         if old_day==day{old_count}else{0}
     };
-    if count>=PROBE_DAILY_LIMIT{return None}
-    Some(json!({"last_attempt":at,"day":day,"count":count+1,"outcome":"reserved"}))
+    Some(json!({"last_attempt":at,"day":day,"count":count.saturating_add(1),"outcome":"reserved"}))
 }
 async fn active_provider_recovery(s:&crate::App,queue:Option<&Value>,pressure:u8,starting:bool)->Value{
     let enabled=s.guardian.recovery_enabled&&std::env::var("V15_GUARDIAN_PROVIDER_PROBES").as_deref()==Ok("1")&&std::env::var("V12_ENABLE_GEMINI").as_deref()==Ok("1");
@@ -386,8 +404,9 @@ async fn active_provider_recovery(s:&crate::App,queue:Option<&Value>,pressure:u8
     let unavailable=||json!({"enabled":true,"attempted":false,"verified":false,"reason":"deferred"});
     if starting||pressure!=0||!s.connected.load(Ordering::Acquire)||s.store.pause().unwrap_or(true){return unavailable()}
     let Some(q)=queue else{return unavailable()};
-    if q["pending"].as_u64()!=Some(0)||q["claimed"].as_u64()!=Some(0){return unavailable()}
-    let Ok(mut models)=crate::provider_http::text_attempt_models(&s.store)else{return unavailable()};
+    if q["pending"].as_u64().is_none()||q["claimed"].as_u64().is_none(){return unavailable()}
+    let Ok(mut models)=crate::provider_http::guardian_probe_models(&s.store)else{return unavailable()};
+    if std::env::var("V12_ENABLE_SEMANTIC").as_deref()==Ok("1"){models.push(crate::semantic::MODEL.to_owned());}
     if crate::gemini_decisions::configured(){models.push(crate::gemini_decisions::MODEL.to_owned());}
     let circuits=crate::provider_circuit::status();
     let Some(model)=models.iter().find(|m|circuits["models"].as_array().is_some_and(|rows|rows.iter().any(|r|r["model"].as_str()==Some(m.as_str())&&r["state"]=="awaiting_probe")))else{
@@ -395,7 +414,7 @@ async fn active_provider_recovery(s:&crate::App,queue:Option<&Value>,pressure:u8
     };
     let Ok(previous)=s.store.dash_setting("guardian_provider_probe")else{return unavailable()};
     let Some(mut next)=probe_reservation(&previous,chrono::Utc::now().timestamp())else{
-        return json!({"enabled":true,"attempted":false,"verified":false,"reason":"persistent_probe_budget","last":previous})
+        return json!({"enabled":true,"attempted":false,"verified":false,"reason":"probe_cooldown_or_invalid_clock","last":previous})
     };
     if s.store.dash_save("guardian_provider_probe",&next).is_err(){return unavailable()}
     let result=tokio::time::timeout(Duration::from_secs(14),crate::provider_http::guardian_probe(&s.store,model)).await;
@@ -410,7 +429,7 @@ async fn active_provider_recovery(s:&crate::App,queue:Option<&Value>,pressure:u8
     };
     next["outcome"]=json!(reason);next["verified"]=json!(verified);
     let persisted=s.store.dash_save("guardian_provider_probe",&next).is_ok();
-    json!({"enabled":true,"attempted":true,"verified":verified,"reason":reason,"result_persisted":persisted,"daily_limit":PROBE_DAILY_LIMIT,"min_interval_secs":PROBE_INTERVAL_SECS,"personal_data_sent":false,"dispatch_replay":false})
+    json!({"enabled":true,"attempted":true,"verified":verified,"reason":reason,"result_persisted":persisted,"daily_limit":Value::Null,"min_interval_secs":PROBE_INTERVAL_SECS,"personal_data_sent":false,"dispatch_replay":false})
 }
 pub(crate) async fn monitor(s:Arc<crate::App>){
     let startup=Instant::now();
@@ -502,12 +521,12 @@ mod tests {
     #[test] fn bounded_backoff_and_reset_after_success() {
         let now = Instant::now();
         let mut w = local(now);
-        for expected in [30, 60, 120, 1800, 1800] {
+        for expected in [30, 60, 120, 300, 300] {
             w.begin(now);
             assert_eq!(w.finish(now, Outcome::Failed, true).0, expected);
         }
-        assert_eq!(w.state(now), "retry_budget_exhausted");
-        assert_eq!(w.recovery_attempts, 3);
+        assert_eq!(w.state(now), "recovering");
+        assert_eq!(w.recovery_attempts, 5);
         assert_eq!(w.finish(now, Outcome::Healthy, true).0, 1800);
         assert_eq!(w.failures, 0);
         assert_eq!(w.finish(now, Outcome::Failed, true).0, 30);
@@ -583,10 +602,10 @@ mod journal_tests{
 
 #[cfg(test)]mod supervisor_tests{
  use super::*;
- #[test]fn disabled_and_exhausted_recovery_never_restart(){
+ #[test]fn disabled_recovery_stops_but_enabled_never_exhausts(){
     assert_eq!(restart_delay(false,0),None);
     for (i,d) in [30,60,120].into_iter().enumerate(){assert_eq!(restart_delay(true,i as u32),Some(Duration::from_secs(d)));}
-    assert_eq!(restart_delay(true,3),None);
+    assert_eq!(restart_delay(true,3),Some(Duration::from_secs(300)));assert_eq!(restart_delay(true,u32::MAX),Some(Duration::from_secs(300)));
  }
 }
 
@@ -650,14 +669,14 @@ mod functional_tests{
 
 #[cfg(test)]mod active_probe_tests{
  use super::*;
- #[test]fn persisted_budget_survives_restart_and_clock_regression(){
+ #[test]fn persisted_cooldown_survives_restart_and_clock_regression(){
     let now=86400;let a=probe_reservation(&Value::Null,now).unwrap();
-    assert!(probe_reservation(&a,now+899).is_none());
+    assert!(probe_reservation(&a,now+59).is_none());
     assert!(probe_reservation(&a,now-1).is_none());
-    let b=probe_reservation(&a,now+900).unwrap();
-    let c=probe_reservation(&b,now+1800).unwrap();
-    let d=probe_reservation(&c,now+2700).unwrap();
-    assert!(probe_reservation(&d,now+3600).is_none());
+    let b=probe_reservation(&a,now+60).unwrap();
+    let c=probe_reservation(&b,now+120).unwrap();
+    let d=probe_reservation(&c,now+180).unwrap();
+    assert_eq!(probe_reservation(&d,now+240).unwrap()["count"],5);
     assert_eq!(probe_reservation(&d,now+86400).unwrap()["count"],1);
     assert!(probe_reservation(&json!({"bad":true}),now).is_none());
  }
@@ -665,3 +684,14 @@ mod functional_tests{
 
 #[cfg(test)]mod memory_backlog_tests{use super::*;
 #[test]fn backlog_delay_is_recorded_but_never_overrides_failure_recovery(){let g=Guardian::new(true);g.begin("memory_backfill");assert_eq!(g.finish_with_delay("memory_backfill",Outcome::Healthy,Some(30)),Duration::from_secs(30));assert_eq!(g.workers.lock().unwrap()["memory_backfill"].next_secs,30);g.begin("memory_backfill");let d=g.finish_with_delay("memory_backfill",Outcome::Failed,Some(15));assert_eq!(d.as_secs(),FAST_RETRY[0]);g.begin("memory_backfill");assert_eq!(g.finish("memory_backfill",Outcome::Healthy),Duration::from_secs(900));}}
+
+#[cfg(test)]mod v17_drain_schedule_tests{use super::*;
+ #[test]fn successful_history_can_continue_immediately_but_errors_back_off(){
+  let g=Guardian::new(true);g.begin("memory_backfill");
+  assert_eq!(g.finish_with_delay("memory_backfill",Outcome::Healthy,Some(1)),Duration::from_secs(1));
+  g.begin("memory_backfill");assert!(g.finish_with_delay("memory_backfill",Outcome::Failed,Some(1)).as_secs()>1);
+ }
+}
+
+#[cfg(test)]mod guardian_outbox_tests{use super::*;
+#[test]fn incident_and_recovery_emit_once_without_skipped_clear(){let st=crate::store::Store::open(std::path::Path::new(":memory:")).unwrap();let mut states=BTreeMap::from([("calendar_availability".to_owned(),"healthy".to_owned())]);journal(&st,&states).unwrap();states.insert("calendar_availability".into(),"attention".into());journal(&st,&states).unwrap();journal(&st,&states).unwrap();states.insert("calendar_availability".into(),"not_applicable".into());journal(&st,&states).unwrap();states.insert("calendar_availability".into(),"healthy".into());journal(&st,&states).unwrap();journal(&st,&states).unwrap();let mut c=st.read().unwrap();#[derive(QueryableByName)]struct Out{#[diesel(sql_type=Text)]state:String}let rows=sql_query("SELECT state FROM activity WHERE kind='bark_guardian' ORDER BY seq").load::<Out>(&mut *c).unwrap();assert_eq!(rows.iter().map(|r|r.state.as_str()).collect::<Vec<_>>(),vec!["attention","healthy"]);}}
