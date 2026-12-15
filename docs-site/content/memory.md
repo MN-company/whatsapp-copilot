@@ -27,3 +27,5 @@ Batches contain up to 80 messages; the default memory request budget is 24 per U
 Use [copilot_runtime](/docs/tools/#tool-copilot_runtime) to inspect local messages available, remaining eligible text, processed chats, completed batches and proposals. Inspect [memory_retrieve](/docs/tools/#tool-memory_retrieve) and [memory_history](/docs/tools/#tool-memory_history) for approved records and provenance. Local completion is not proof of complete WhatsApp server history. Requests for additional history need a valid stored anchor; never claim all remote messages were downloaded.
 
 Memory quality and complete eligible-input classification remain [release gates](/docs/release/).
+
+V18 also offers an explicitly approved free-model extraction path with independent review. This does not imply free review, automatic sharing or permission to send group history to a new provider. Review memory cards by exact chat, and distinguish confirmed facts from proposals.
