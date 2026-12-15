@@ -20,8 +20,7 @@ fn digest(s:&str)->String{format!("{:x}",Sha256::digest(s.as_bytes()))}
 fn valid_cookie(s:&str)->bool{s.len()==43&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_')}
 fn epoch(key:&str)->String{digest(&format!("v12-dashboard:{key}"))}
 fn cookie(h:&HeaderMap)->Option<&str>{
- let mut tokens=h.get_all(header::COOKIE).iter().filter_map(|v|v.to_str().ok()).flat_map(|v|v.split(';')).map(str::trim).filter_map(|s|s.strip_prefix("__Host-copilot_session="));
- let token=tokens.next()?;if tokens.next().is_some()||!valid_cookie(token){return None}Some(token)
+ crate::auth_headers::named_cookie(h,COOKIE).filter(|v|valid_cookie(v))
 }
 fn bootstrap_key(s:&App)->String{std::env::var("DASHBOARD_ACCESS_TOKEN").ok().filter(|v|v.len()>=32).unwrap_or_else(||s.token.clone())}
 // The dashboard's password and session epoch are independent from MCP tokens.
@@ -32,7 +31,7 @@ const PASSWORD_ROUNDS:std::num::NonZeroU32=std::num::NonZeroU32::new(600_000).un
 fn setup_link_valid(h:&HeaderMap,configured:Option<&str>,at:i64)->bool{
     let Some((hash,expires))=configured.and_then(|v|v.split_once(':'))else{return false};
     if hash.len()!=64||!expires.parse::<i64>().is_ok_and(|v|v>at){return false}
-    let Some(code)=h.get(header::AUTHORIZATION).and_then(|v|v.to_str().ok()).and_then(|v|v.strip_prefix("Bearer ")).filter(|v|valid_cookie(v))else{return false};
+    let Some(code)=crate::auth_headers::bearer(h).filter(|v|valid_cookie(v))else{return false};
     bool::from(digest(code).as_bytes().ct_eq(hash.as_bytes()))
 }
 // Recovery is independent of enrollment and operator credentials. Only the Railway owner can issue a grant.
@@ -51,7 +50,7 @@ fn device_token(key:&str,origin:&str)->String{
 }
 fn device_trusted(h:&HeaderMap,key:&str,origin:&str)->bool{
     let expected=device_token(key,origin);
-    h.get(header::COOKIE).and_then(|v|v.to_str().ok()).into_iter().flat_map(|v|v.split(';')).map(str::trim).find_map(|s|s.strip_prefix("__Host-copilot_device=")).is_some_and(|v|bool::from(v.as_bytes().ct_eq(expected.as_bytes())))
+    crate::auth_headers::named_cookie(h,DEVICE_COOKIE).is_some_and(|v|bool::from(v.as_bytes().ct_eq(expected.as_bytes())))
 }
 fn make_account(password:&str)->Result<OwnerAccount>{
     ensure!(password_valid(password),"password_length");
@@ -129,7 +128,7 @@ fn key(s:&App)->Result<String>{Ok(s.store.owner_account()?.map(|a|a.session_key)
 static AUTH_LANE:tokio::sync::Mutex<Vec<std::time::Instant>>=tokio::sync::Mutex::const_new(Vec::new());
 static AUTH_OWNER_LANE:tokio::sync::Mutex<Vec<std::time::Instant>>=tokio::sync::Mutex::const_new(Vec::new());
 static AUTH_PASSKEY_LANE:tokio::sync::Mutex<Vec<std::time::Instant>>=tokio::sync::Mutex::const_new(Vec::new());
-fn authorized(h:&HeaderMap,k:&str)->bool{h.get(header::AUTHORIZATION).and_then(|v|v.to_str().ok()).and_then(|v|v.strip_prefix("Bearer ")).is_some_and(|v|bool::from(v.as_bytes().ct_eq(k.as_bytes())))}
+fn authorized(h:&HeaderMap,k:&str)->bool{crate::auth_headers::bearer(h).is_some_and(|v|bool::from(v.as_bytes().ct_eq(k.as_bytes())))}
 #[derive(QueryableByName)]struct TextRow{#[diesel(sql_type=Text)]value:String}
 #[derive(QueryableByName)]struct PolicyRow{#[diesel(sql_type=Text)]jid:String,#[diesel(sql_type=Text)]payload:String,#[diesel(sql_type=Text)]name:String}
 #[derive(QueryableByName)]struct EventRow{#[diesel(sql_type=Text)]chat:String,#[diesel(sql_type=Text)]mid:String,#[diesel(sql_type=Text)]state:String,#[diesel(sql_type=Text)]reply:String,#[diesel(sql_type=Text)]reason:String,#[diesel(sql_type=BigInt)]created_ms:i64,#[diesel(sql_type=BigInt)]updated_ms:i64}
@@ -387,7 +386,7 @@ async fn dispatch(s:Arc<App>,a:Value)->Result<Value>{
         "v18_free_reactive_save"=>{ensure!(a["confirmed"]==true,"explicit owner provider and exact chat approval required");crate::free_provider::configure_reactive(&s.store,&a).await},
         "v18_free_hold_clear"=>{ensure!(a["confirmed"]==true,"explicit owner cost review required");crate::free_provider::clear_cost_hold(&s.store,&a["expected"])},
         "v18_free_models_status"=>crate::free_provider::status(&s.store),
-        "v18_free_models_save"=>{ensure!(a["confirmed"]==true,"explicit owner provider and privacy approval required");crate::free_provider::configure(&s.store,a["expected_revision"].as_i64().context("revision required")?,a["enabled"].as_bool().context("enabled required")?,&a["candidates"],&a["extractor"],&a["reviewer"]).await},
+        "v18_free_models_save"=>{ensure!(a["confirmed"]==true,"explicit owner provider and privacy approval required");crate::free_provider::configure(&s.store,a["expected_revision"].as_i64().context("revision required")?,a["enabled"].as_bool().context("enabled required")?,a["hybrid"].as_bool().unwrap_or(false),&a["candidates"],&a["extractor"],&a["reviewer"]).await},
         "v18_extensions_status"=>crate::command_engine::extension_status(&s.store),
         "v18_extensions_save"=>{ensure!(a["confirmed"]==true,"explicit owner extension configuration required");crate::command_engine::save_extensions(&s.store,&a["extensions"],a["expected_revision"].as_i64().context("revision required")?)},
         "v18_benchmark_runs"=>crate::model_benchmark::runs(&s.store),
@@ -575,7 +574,7 @@ async fn endpoint(State(s):State<Arc<App>>,h:HeaderMap,Json(a):Json<Value>)->Res
         }
         if action=="account_recover"{
             if account.is_none(){return denied()}
-            let Some(code)=h.get(header::AUTHORIZATION).and_then(|v|v.to_str().ok()).and_then(|v|v.strip_prefix("Bearer ")).filter(|v|valid_cookie(v))else{return denied()};
+            let Some(code)=crate::auth_headers::bearer(&h).filter(|v|valid_cookie(v))else{return denied()};
             let emergency=recovery_grant(&h,std::env::var("WACOPILOT_OWNER_RECOVERY_SHA256").ok().as_deref(),now());
             if emergency.is_none()&&!s.store.recovery_key_matches(&digest(code)).unwrap_or(false){return denied()}
         }
@@ -599,7 +598,7 @@ async fn endpoint(State(s):State<Arc<App>>,h:HeaderMap,Json(a):Json<Value>)->Res
         }
         let next_key=if action=="account_recover"{
             let Some(acc)=account else{return denied()};
-            let Some(code)=h.get(header::AUTHORIZATION).and_then(|v|v.to_str().ok()).and_then(|v|v.strip_prefix("Bearer ")).filter(|v|valid_cookie(v)) else{return denied()};
+            let Some(code)=crate::auth_headers::bearer(&h).filter(|v|valid_cookie(v)) else{return denied()};
             let grant=digest(code);
             let emergency=recovery_grant(&h,std::env::var("WACOPILOT_OWNER_RECOVERY_SHA256").ok().as_deref(),now());
             let password=a["password"].as_str().unwrap_or("").to_owned();

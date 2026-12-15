@@ -109,7 +109,7 @@ const ROLES:[&str;7]=["text","fallback","media","learning","reasoning","search",
 const TEXT_MODELS:[&str;5]=["gemini-3.5-flash-lite","gemini-3.5-flash","gemini-3.6-flash","gemini-3.8-flash","gemini-3.1-pro-preview"];
 fn defaults()->Result<Value>{
     let primary=configured_model("GEMINI_MODEL","gemini-3.5-flash-lite")?;
-    let fallback=configured_model("GEMINI_FALLBACK_MODEL",if primary=="gemini-3.5-flash-lite"{"gemini-3.8-flash"}else{"gemini-3.5-flash-lite"})?;
+    let fallback=configured_model("GEMINI_FALLBACK_MODEL",if primary=="gemini-3.5-flash-lite"{"gemini-3.5-flash"}else{"gemini-3.5-flash-lite"})?;
     Ok(json!({"text":primary,"fallback":fallback,"media":primary,"learning":primary,"reasoning":configured_model("GEMINI_VOICE_REASONING_MODEL","gemini-3.8-flash")?,"search":configured_model("GEMINI_VOICE_SEARCH_MODEL","gemini-3.5-flash-lite")?,"live":configured_model("GEMINI_LIVE_MODEL","gemini-3.8-live")?}))
 }
 fn compatible(role:&str,model:&str)->bool{
@@ -136,10 +136,16 @@ pub fn selected_model(st:&crate::store::Store,role:&str)->Result<String>{selecte
 pub fn text_model(st:&crate::store::Store)->Result<String>{selected_model(st,"text")}
 pub fn expert_model(st:&crate::store::Store,search:bool)->Result<String>{selected_model(st,if search{"search"}else{"reasoning"})}
 pub fn text_attempt_models(st:&crate::store::Store)->Result<Vec<String>>{let v=selected(st)?;let mut result=vec![v["text"].as_str().ok_or_else(||anyhow::anyhow!("provider_configuration"))?.to_owned()];let fallback=v["fallback"].as_str().ok_or_else(||anyhow::anyhow!("provider_configuration"))?;if !result.iter().any(|m|m==fallback){result.push(fallback.to_owned())}Ok(result)}
+// Preserve the reviewed list, but never let a cost-table tie, latency, or
+// subjective complexity label promote a stronger Gemini model over Lite.
+fn economy_order(mut names:Vec<String>)->Vec<String>{
+    names.sort_by_key(|m|if m.starts_with("openrouter:"){0}else{match m.as_str(){"gemini-3.5-flash-lite"=>1,"gemini-3.5-flash"=>2,"gemini-3.6-flash"=>3,_=>4}});
+    names
+}
 pub fn routed_text_models(st:&crate::store::Store,kind:&str,alternate:Option<&str>)->Result<Vec<String>>{
     use crate::cost_router::{Model,Provider,Task};
     let names=text_attempt_models(st)?;
-    let Some((budget,costs))=st.v18_route_snapshot(kind,&names)?else{return Ok(names)};
+    let Some((budget,costs))=st.v18_route_snapshot(kind,&names)?else{let mut all=names;if let Some(id)=alternate{all.push(id.to_owned());}return Ok(economy_order(all))};
     let tests=st.dash_setting("gemini_model_tests")?;
     let circuit=crate::provider_circuit::status();
     let now=chrono::Utc::now().timestamp();
@@ -152,9 +158,9 @@ pub fn routed_text_models(st:&crate::store::Store,kind:&str,alternate:Option<&st
     // Alternate was already exact-chat, credential, policy and synthetic-qualified by its adapter.
     if let Some(id)=alternate{remaining.push(Model{provider:Provider::OpenRouter,id,tasks:&[Task::Text],qualified:true,available:true,privacy_approved:true,max_cost_micros:Some(0),latency_ms:u64::MAX});}
     while let Some(m)=crate::cost_router::route(Task::Text,&remaining,budget,false){let id=m.id.to_owned();ordered.push(id.clone());remaining.retain(|v|v.id!=id.as_str());}
-    Ok(ordered)
+    Ok(economy_order(ordered))
 }
-pub fn model_status(st:&crate::store::Store)->Value{let v=selected(st).unwrap_or(Value::Null);json!({"configured_text":model_name("GEMINI_MODEL",None),"text":v["text"],"text_attempt_models":text_attempt_models(st).ok(),"media":v["media"],"learning":v["learning"],"voice_reasoning":v["reasoning"],"voice_search":v["search"],"live":v["live"],"embedding":"gemini-embedding-2","text_request_timeout_ms":12000,"configuration_only":true,"decisions":crate::gemini_decisions::status()})}
+pub fn model_status(st:&crate::store::Store)->Value{let v=selected(st).unwrap_or(Value::Null);json!({"configured_text":model_name("GEMINI_MODEL",None),"text":v["text"],"text_attempt_models":text_attempt_models(st).ok(),"media":v["media"],"learning":v["learning"],"voice_reasoning":v["reasoning"],"voice_search":v["search"],"live":v["live"],"embedding":"gemini-embedding-2","text_request_timeout_ms":12000,"generation_routing":"economy_first","complexity_promotes_model":false,"same_model_repair":true,"memory_interactive_fallback":false,"configuration_only":true,"decisions":crate::gemini_decisions::status()})}
 pub fn model_settings(st:&crate::store::Store)->Result<Value>{
     let config=selected(st)?;let catalog=st.dash_setting("gemini_model_catalog")?;
     let mut options=json!({});
@@ -261,3 +267,5 @@ pub fn text_retryable(reason:&str)->bool{retryable(reason)||matches!(reason,"pro
 pub fn request_reason(e:&reqwest::Error)->&'static str{if e.is_timeout(){"provider_timeout"}else{"provider_transport"}}
 #[cfg(test)]mod migration_tests{use super::*;#[test]fn retired_ids_and_thinking_are_migrated(){assert_eq!(migrate_model("gemini-2.5-flash"),"gemini-3.5-flash-lite");assert_eq!(migrate_model("gemini-2.5-pro"),"gemini-3.8-flash");assert_eq!(generation_config("gemini-3.5-flash-lite",true)["thinkingConfig"]["thinkingLevel"],"MINIMAL");assert_eq!(generation_config("gemini-3.8-flash",true)["thinkingConfig"]["thinkingLevel"],"LOW");assert!(!text_retryable("provider_auth"));assert!(!text_retryable("provider_safety_block"));}}
 #[cfg(test)]mod model_status_tests{use super::*;#[test]fn only_model_identifiers_are_exposed(){assert_eq!(safe_model_name("models/gemini-2.5-flash"),Some("gemini-2.5-flash"));assert_eq!(safe_model_name("not a model"),None);assert_eq!(safe_model_name("gemini-test?secret=fixture"),None);}}
+
+#[cfg(test)]mod economy_routing_tests{use super::*;#[test]fn no_premature_expensive_model_or_unqualified_insertion(){let names=vec!["gemini-3.8-flash".into(),"gemini-3.5-flash".into(),"gemini-3.5-flash-lite".into(),"openrouter:fixture/model:free@fixture".into()];let v=economy_order(names);assert_eq!(v[0],"openrouter:fixture/model:free@fixture");assert_eq!(v[1],"gemini-3.5-flash-lite");assert_eq!(v[2],"gemini-3.5-flash");assert_eq!(v[3],"gemini-3.8-flash");assert_eq!(economy_order(vec!["gemini-3.8-flash".into()]),vec!["gemini-3.8-flash"]);}}

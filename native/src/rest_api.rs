@@ -103,8 +103,7 @@ async fn authorize(s:&Arc<App>,raw:String,scope:&'static str)->Result<Principal,
 async fn auth(State(s):State<Arc<App>>,mut req:Request,next:Next)->Response{
     let started=Instant::now();
     let enabled=configured_token(&s).is_some()||std::env::var("V15_REST_INTEGRATORS").as_deref()==Ok("1");
-    let raw=req.headers().get(header::AUTHORIZATION).and_then(|v|v.to_str().ok())
-        .and_then(|v|v.strip_prefix("Bearer ")).filter(|v|valid_token(v)).map(str::to_owned);
+    let raw=crate::auth_headers::bearer(req.headers()).filter(|v|valid_token(v)).map(str::to_owned);
     let response=if !enabled{StatusCode::NOT_FOUND.into_response()}
     else if let (Some(raw),Some(scope))=(raw,scope_for(req.method(),req.uri().path())){
         match authorize(&s,raw,scope).await{

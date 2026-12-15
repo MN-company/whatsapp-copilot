@@ -1,4 +1,4 @@
-name: V17 public validation
+name: Public release validation
 on:
   workflow_dispatch:
   push:
@@ -35,6 +35,9 @@ jobs:
           node --test sdk/javascript/test.mjs
           python3 -m unittest discover -s tests -p test_integrators.py
           python3 -m unittest discover -s tests -p test_v15_selfhost.py
+          if [ -f tests/test_v18_backup_pull.py ]; then python3 -m unittest discover -s tests -p test_v18_backup_pull.py; fi
+          if [ -f scripts/benchmark_v17_decisions.py ]; then python3 scripts/benchmark_v17_decisions.py --self-test; fi
+          if [ -f dashboard/tests/v18-contract.test.cjs ]; then node --test dashboard/tests/v18-contract.test.cjs; fi
           (cd sdk/python && python3 -m unittest -v test_client)
   native:
     runs-on: ubuntu-latest

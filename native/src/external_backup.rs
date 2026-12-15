@@ -86,7 +86,7 @@ fn restore_archive(b:&[u8],dest:&Path)->Result<Value>{
     let result=(||->Result<Value>{
         for (i,n) in FILES.iter().enumerate(){let p=dest.join(n);write_private(&p,files[i])?;backup::verify(&p)?;}
         let drill=dest.join("schema-drill.db");fs::copy(dest.join(FILES[0]),&drill)?;
-        let restored=crate::store::Store::open(&drill)?;let (messages,chats)=restored.counts()?;drop(restored);backup::verify(&drill)?;
+        let restored=crate::store::Store::open(&drill)?;let (messages,chats)=restored.counts()?;let _=restored.v18_cost_status()?;let _=restored.v18_price_status()?;let _=crate::command_engine::extension_status(&restored)?;let _=crate::coordination::list(&restored)?;drop(restored);backup::verify(&drill)?;
         for suffix in ["","-wal","-shm"]{let _=fs::remove_file(dest.join(format!("schema-drill.db{suffix}")));}
         Ok(json!({"snapshot":meta["snapshot"],"created_at":meta["created_at"],"restored_messages":messages,"restored_chats":chats,"application_restore_tested":true,"session_database_integrity_verified":true,"session_connected":false}))
     })();
@@ -150,6 +150,13 @@ pub fn decorate(root:&Path,v:&mut Value){
         v["external_active_key_verified"]=json!(p["key_generation"]==key_generation());
     }
 }
+fn verify_protected(data:&[u8],proof:&Value,active:&[u8;32],legacy:Option<&[u8;32]>)->Result<()>{
+    ensure!(proof["ciphertext_sha256"].as_str()==Some(hash(data).as_str()),"protected remote backup changed");
+    let plain=restore_decrypt(data.to_vec(),active,legacy)?;
+    let (meta,_)=unpack(&plain)?;
+    ensure!(meta["snapshot"]==proof["snapshot"]&&meta["created_at"]==proof["created_at"],"protected backup proof mismatch");
+    Ok(())
+}
 static EXTERNAL_SYNC_LOCK:tokio::sync::Mutex<()>=tokio::sync::Mutex::const_new(());
 pub async fn sync(root:&Path)->Result<()>{
     let _guard=EXTERNAL_SYNC_LOCK.lock().await;
@@ -157,8 +164,16 @@ pub async fn sync(root:&Path)->Result<()>{
     let local=backup::status(root)?;
     ensure!(local["verified_copy_present"]==true&&local["application_restore_tested"]==true,"local restore proof required");
     let prior=proof(root);
-    if prior.as_ref().is_some_and(|p|p["verified"]==true&&p["snapshot"]==local["snapshot"]&&p["key_generation"]==key_generation()){return Ok(())}
     let s3=S3::new()?;let k=key()?;
+    let legacy=if key_generation()=="v2"{read_key("V12_BACKUP_KEY").ok()}else{None};
+    // A cached proof is not evidence that the remote object still exists.
+    // Authenticate the protected recovery point before any subsequent write.
+    if let Some(p)=prior.as_ref().filter(|p|p["verified"]==true){
+        let protected=p["slot"].as_u64().filter(|n|*n<2).context("invalid protected backup slot")? as usize;
+        let data=s3.get(protected).await?.context("protected remote backup missing; manual recovery required")?;
+        verify_protected(&data,p,&k,legacy.as_ref())?;
+        if p["snapshot"]==local["snapshot"]&&p["key_generation"]==key_generation(){return Ok(())}
+    }
     // If the local proof is absent, inspect both remote slots before choosing
     // a destination. Never overwrite an unreadable or sole authenticated backup.
     let slot=if let Some(slot)=prior.as_ref().filter(|p|p["verified"]==true).and_then(|p|p["slot"].as_u64()).filter(|n|*n<2){1-slot as usize}else{
@@ -177,6 +192,8 @@ pub async fn sync(root:&Path)->Result<()>{
     // Read the alternate slot before writing. If a previous PUT succeeded but
     // acknowledgement/verification failed, authenticate and adopt that exact snapshot.
     let remote=s3.get(slot).await?;
+    // Never silently overwrite an object whose authenticity cannot be established.
+    if let Some(data)=remote.as_ref(){let plain=restore_decrypt(data.clone(),&k,legacy.as_ref())?;let _=unpack(&plain)?;}
     let matching=remote.as_ref().and_then(|v|decrypt(v.clone(),&k).ok()).is_some_and(|plain|plain==packed);
     let (unpacked,digest)=if matching{
         let downloaded=remote.context("remote backup missing")?;
@@ -198,18 +215,43 @@ pub async fn sync(root:&Path)->Result<()>{
     println!("v13: encrypted off-volume backup restored and verified");
     Ok(())
 }
-pub async fn restore_latest(dest:PathBuf)->Result<Value>{
+fn restore_destination(dest:PathBuf)->Result<PathBuf>{
     ensure!(!dest.exists(),"restore destination must not exist");
     let parent=dest.parent().context("restore parent")?.canonicalize()?;
-    if let Ok(root)=std::env::var("V12_STATE_DIR"){let root=Path::new(&root);ensure!(!parent.starts_with(root),"restore outside live state");}
+    if let Ok(root)=std::env::var("V12_STATE_DIR"){
+        let root=Path::new(&root);
+        let canonical=root.canonicalize().unwrap_or_else(|_|root.to_path_buf());
+        ensure!(!parent.starts_with(&canonical),"restore outside live state");
+    }
     ensure!(!parent.starts_with("/legacy")&&!parent.starts_with("/data/store")&&!parent.starts_with("/data/state")&&!parent.starts_with("/data/voice-auth"),"restore outside legacy state");
-    let dest=parent.join(dest.file_name().context("restore destination")?);
-    let s3=S3::new()?;let k=key()?;let legacy=if key_generation()=="v2"{read_key("V12_BACKUP_KEY").ok()}else{None};let mut best:Option<(String,Vec<u8>)>=None;
+    Ok(parent.join(dest.file_name().context("restore destination")?))
+}
+/// Restore a separately retained encrypted object without contacting S3 or WhatsApp.
+pub fn restore_file(source:&Path,dest:PathBuf)->Result<Value>{
+    let active=key()?;
+    let legacy=if key_generation()=="v2"{read_key("V12_BACKUP_KEY").ok()}else{None};
+    restore_file_with_keys(source,dest,&active,legacy.as_ref())
+}
+fn restore_file_with_keys(source:&Path,dest:PathBuf,active:&[u8;32],legacy:Option<&[u8;32]>)->Result<Value>{
+    use std::io::Read;
+    let dest=restore_destination(dest)?;
+    let f=OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(source)?;
+    let meta=f.metadata()?;
+    ensure!(meta.is_file()&&meta.len()<=((MAX+64) as u64),"invalid offline archive");
+    let mut sealed=Vec::new();
+    f.take((MAX+65) as u64).read_to_end(&mut sealed)?;
+    ensure!(sealed.len()<=MAX+64&&sealed.len() as u64==meta.len(),"offline archive size changed");
+    let plain=restore_decrypt(sealed,active,legacy)?;
+    restore_archive(&plain,&dest)
+}
+pub async fn restore_latest(dest:PathBuf)->Result<Value>{
+    let dest=restore_destination(dest)?;
+    let s3=S3::new()?;let k=key()?;let legacy=if key_generation()=="v2"{read_key("V12_BACKUP_KEY").ok()}else{None};let mut best:Option<(chrono::DateTime<chrono::FixedOffset>,Vec<u8>)>=None;
     for slot in 0..2{
         if let Ok(Some(v))=s3.get(slot).await{
             if let Ok(plain)=restore_decrypt(v,&k,legacy.as_ref()){
                 if let Ok((meta,_))=unpack(&plain){
-                    let t=meta["created_at"].as_str().context("archive time")?.to_owned();
+                    let t=chrono::DateTime::parse_from_rfc3339(meta["created_at"].as_str().context("archive time")?)?;
                     if best.as_ref().is_none_or(|(old,_)|t>*old){best=Some((t,plain));}
                 }
             }
@@ -235,3 +277,58 @@ pub async fn restore_latest(dest:PathBuf)->Result<Value>{
 }
 
 #[cfg(test)]mod rotation_tests{use super::*;#[test]fn previous_key_remains_recoverable(){let a=[1;32];let b=[2;32];let sealed=encrypt(b"old".to_vec(),&a).unwrap();assert_eq!(restore_decrypt(sealed.clone(),&b,Some(&a)).unwrap(),b"old");assert!(restore_decrypt(sealed,&b,None).is_err());}}
+
+#[cfg(test)]
+mod protected_slot_tests{
+    use super::*;
+    #[test]
+    fn protected_slot_rejects_tamper_and_mismatched_proof(){
+        let files=[b"one".as_slice(),b"two".as_slice()];
+        let meta=json!({"snapshot":"snapshot-123","format":1,"created_at":"2026-12-01T10:00:00Z","files":FILES.iter().zip(files).map(|(n,b)|json!({"name":n,"bytes":b.len(),"sha256":hash(b)})).collect::<Vec<_>>()});
+        let m=serde_json::to_vec(&meta).unwrap();
+        let mut b=Vec::new();b.extend((m.len() as u32).to_be_bytes());b.extend(m);
+        for f in files{b.extend((f.len() as u64).to_be_bytes());b.extend(f);}
+        let key=[3u8;32];let sealed=encrypt(b,&key).unwrap();
+        let mut proof=json!({"ciphertext_sha256":hash(&sealed),"snapshot":meta["snapshot"],"created_at":meta["created_at"]});
+        assert!(verify_protected(&sealed,&proof,&key,None).is_ok());
+        let mut corrupt=sealed.clone();let last=corrupt.len()-1;corrupt[last]^=1;
+        assert!(verify_protected(&corrupt,&proof,&key,None).is_err());
+        proof["snapshot"]=json!("snapshot-456");
+        assert!(verify_protected(&sealed,&proof,&key,None).is_err());
+        assert!(verify_protected(&sealed,&proof,&[4u8;32],None).is_err());
+    }
+}
+
+#[cfg(test)]
+mod independent_restore_tests{
+    use super::*;
+    use diesel::{Connection,RunQueryDsl,SqliteConnection,sql_query};
+    #[test]
+    fn encrypted_offline_restore_works_without_s3_and_rejects_tamper(){
+        let root=tempfile::tempdir().unwrap();
+        for n in FILES{
+            let mut c=SqliteConnection::establish(root.path().join(n).to_str().unwrap()).unwrap();
+            sql_query("CREATE TABLE fixture(id INTEGER)").execute(&mut c).unwrap();
+        }
+        let v=backup::create(root.path()).unwrap();
+        let k=[9u8;32];
+        let packed=manifest(root.path(),&v).unwrap();
+        let sealed=encrypt(packed,&k).unwrap();
+        let src=root.path().join("archive.enc");
+        fs::write(&src,&sealed).unwrap();
+        let dest=root.path().join("restore");
+        let out=restore_file_with_keys(&src,dest.clone(),&k,None).unwrap();
+        assert_eq!(out["application_restore_tested"],true);
+        assert_eq!(out["session_connected"],false);
+        for n in FILES{backup::verify(&dest.join(n)).unwrap();}
+        assert!(restore_file_with_keys(&src,dest,&k,None).is_err());
+        let wrong=root.path().join("wrong");
+        assert!(restore_file_with_keys(&src,wrong.clone(),&[8u8;32],None).is_err());
+        assert!(!wrong.exists());
+        let mut tampered=sealed;let last=tampered.len()-1;tampered[last]^=1;
+        fs::write(&src,tampered).unwrap();
+        let bad=root.path().join("bad");
+        assert!(restore_file_with_keys(&src,bad.clone(),&k,None).is_err());
+        assert!(!bad.exists());
+    }
+}

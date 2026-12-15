@@ -337,6 +337,7 @@ async fn semantic_review(st:&Store,rows:&[Row],policy:&Value,model:&str,proposal
   }).collect::<Vec<_>>();
   let rejected=total-kept.len();return Ok((kept,rejected))
  }
+ ensure!(!crate::free_provider::hybrid_for(st)?,"independent Gemini reviewer unavailable");
  let prior=crate::memory_consolidation::review_current(st,chat,policy,full_history_provider())?;
  let mut cfg=crate::provider_http::generation_config(model,false);
  cfg["responseMimeType"]=json!("application/json");
@@ -351,6 +352,9 @@ async fn semantic_review(st:&Store,rows:&[Row],policy:&Value,model:&str,proposal
  let rejected=proposals.len()-kept.len();
  Ok((proposals.into_iter().enumerate().filter_map(|(i,mut p)|{p.decision_conflict=conflicts.contains(&i);kept.contains(&i).then_some(p)}).collect(),rejected))
 }
+// A valid empty result is a completed extraction, including locally rejected weak candidates.
+// Background memory never inherits the expensive interactive fallback. Retry only malformed evidence on the same configured extractor.
+fn repairable_extraction(reason:&str)->bool{matches!(reason,"memory_invalid_output"|"memory_invalid_evidence"|"provider_invalid_json"|"provider_output_limit"|"provider_incomplete")}
 static EXTRACTION_LOCK:tokio::sync::Mutex<()>=tokio::sync::Mutex::const_new(());
 async fn extract(st:&Store,rows:&[Row],policy:&Value)->Result<(Vec<Proposal>,Option<String>,usize,usize,Value)>{
  let _lock=EXTRACTION_LOCK.lock().await;
@@ -358,25 +362,23 @@ async fn extract(st:&Store,rows:&[Row],policy:&Value)->Result<(Vec<Proposal>,Opt
  if input.is_empty(){return Ok((vec![],None,0,0,json!({})))}
  ensure!(serde_json::to_string(&input)?.len()<=MAX_INPUT_BYTES,"memory_invalid_evidence");
  // Names are attached locally only after validated source attribution.
- let models=if crate::free_provider::free_only_for(st)?{vec![crate::free_provider::models_for(st)?.0.id]}else{
-  let primary=crate::provider_http::selected_model(st,"learning")?;
-  let fallback=crate::provider_http::selected_model(st,"fallback")?;
-  if fallback==primary{vec![primary]}else{vec![primary,fallback]}
- };
+ let free=crate::free_provider::free_extraction_for(st)?;
+ let model=if free{crate::free_provider::extractor_for(st)?.id}else{crate::provider_http::selected_model(st,"learning")?};
+ let max_attempts=if free{1}else{2};
  let existing=st.records("memory",None,Some(&rows[0].chat),100)?.into_iter().filter(|v|v["data"]["origin"]=="v15_gemini_relationship_review"&&v["data"]["status"]=="active").filter_map(|v|{let t=v["data"]["text"].as_str()?;if secret_hint(t){return None}Some(t.chars().take(400).collect::<String>())}).take(24).collect::<Vec<_>>();
  // The extractor itself decides if a batch contains useful evidence.
  // Independent review remains mandatory for retained proposals.
  let mut error=anyhow::anyhow!("memory_invalid_output");
  let mut feedback=Value::Null;
- let mut last_valid_empty=None;
- for (n,model) in models.iter().enumerate(){
+ for n in 0..max_attempts{
+  let model=&model;
   let chat=&rows[0].chat;
   let now=chrono::Utc::now().timestamp_millis();
   ensure!(!st.pause()?&&memory_mode_allowed(st,chat,full_history_provider())&&st.policy(chat)?==*policy&&scope_allowed(st,chat,policy)?&&rows.iter().all(|r|permitted(policy,r.source_ms,now)),"memory_policy_changed");
 
   let mut config=crate::provider_http::generation_config(model,false);
   config["responseMimeType"]=json!("application/json");
-  config["maxOutputTokens"]=json!(2048);
+  config["maxOutputTokens"]=json!(if n==0{2048}else{3072});
   if model.starts_with("gemini-3")&&!model.contains("lite"){config["thinkingConfig"]=json!({"thinkingLevel":"LOW"});}
   config["responseSchema"]=json!({"type":"OBJECT","properties":{"memories":{"type":"ARRAY","items":{"type":"OBJECT","properties":{"sources":{"type":"ARRAY","items":{"type":"INTEGER"}},"text":{"type":"STRING"},"category":{"type":"STRING","enum":["shared_language","communication_pattern","relationship_context","interest","preference","shared_experience","correction","durable_context"]},"evidence_kind":{"type":"STRING","enum":["explicit","pattern"]},"why_useful":{"type":"STRING"}},"required":["sources","text","category","evidence_kind","why_useful"]}}},"required":["memories"]});
   let request=json!({
@@ -390,20 +392,17 @@ async fn extract(st:&Store,rows:&[Row],policy:&Value)->Result<(Vec<Proposal>,Opt
    Ok((accepted,raw,rejections))
   }.await;
   match result{Ok((v,raw,rejections))=>{
-   if v.is_empty()&&raw>0&&n+1<models.len(){
-    feedback=rejections.clone();last_valid_empty=Some((v,Some(model.clone()),n+1,raw,rejections));continue
-   }
    let had_candidates=!v.is_empty();
    let (v,semantic_rejected)=semantic_review(st,rows,policy,model,v).await?;
    let mut rejections=rejections;
    if semantic_rejected>0{rejections["semantic_review"]=json!(semantic_rejected);}
    return Ok((v,Some(model.clone()),n+1+if had_candidates{1}else{0},raw,rejections))
   },Err(e)=>{
-   let retry=crate::provider_http::retryable(&e.to_string())||matches!(e.to_string().as_str(),"memory_invalid_output"|"memory_invalid_evidence"|"provider_circuit_open");
+   let retry=repairable_extraction(&e.to_string());
+   if retry{feedback=json!({"reason":"previous_structured_output_invalid","instruction":"Return valid JSON and only source indices that exist; if no candidate qualifies, return an empty memories array."});}
    error=e;if n>0||!retry{break}
   }}
  }
- if let Some((v,m,n,raw,rejections))=last_valid_empty{return Ok((v,m,n+1,raw,rejections))}
  Err(error)
 }
 fn commit(st:&Store,rows:&[Row],policy:&Value,proposals:&[Proposal],now:i64)->Result<usize>{commit_mode(st,rows,policy,proposals,now,full_history_provider())}
@@ -552,9 +551,9 @@ static SNAPSHOT:Mutex<Option<Value>>=Mutex::new(None);
 pub fn status()->Value{SNAPSHOT.lock().ok().and_then(|v|v.clone()).unwrap_or_else(||json!({"state":"not_evaluated","enabled":enabled()}))}
 pub fn batch_schedule(st:&Store)->Result<Value>{
  let saved=st.dash_setting("v18_memory_schedule")?;
- if saved.is_null(){return Ok(json!({"window":null,"free_only":crate::free_provider::free_only_for(st)?,"scheduled":false}))}
+ if saved.is_null(){return Ok(json!({"window":null,"free_only":crate::free_provider::free_only_for(st)?,"hybrid":crate::free_provider::hybrid_for(st)?,"scheduled":false}))}
  ensure!(crate::policy_window::valid(&saved),"invalid memory schedule");
- Ok(json!({"window":saved,"free_only":crate::free_provider::free_only_for(st)?,"scheduled":true}))
+ Ok(json!({"window":saved,"free_only":crate::free_provider::free_only_for(st)?,"hybrid":crate::free_provider::hybrid_for(st)?,"scheduled":true}))
 }
 pub fn save_batch_schedule(st:&Store,window:&Value)->Result<Value>{
  ensure!(crate::policy_window::valid(window),"invalid memory schedule");st.dash_save("v18_memory_schedule",window)?;batch_schedule(st)
@@ -579,6 +578,7 @@ pub async fn run(s:Arc<crate::App>){
   snapshot["activation"]=json!({"backfill_enabled":std::env::var("V15_MEMORY_BACKFILL").as_deref()==Ok("1"),"provider_enabled":std::env::var("V15_MEMORY_GEMINI").as_deref()==Ok("1"),"retrospective_provider_enabled":full_history_provider(),"global_pause":s.store.pause().ok(),"automatic_approval":false,"free_only":crate::free_provider::free_only_for(&s.store).unwrap_or(true)});
   if let Ok(coverage)=coverage(&s.store){snapshot["coverage"]=coverage;}
   snapshot["batch_schedule"]=batch_schedule(&s.store).unwrap_or(Value::Null);
+  snapshot["extraction_routing"]=json!({"interactive_fallback":false,"valid_empty_is_terminal":true,"same_model_repair":true,"hybrid":crate::free_provider::hybrid_for(&s.store).unwrap_or(false)});
   // Drain useful historical work continuously, but sequentially; provider
   // errors retain Guardian backoff and the idle worker does not make calls.
   let next=if snapshot["state"]=="evaluated"&&snapshot["examined"].as_u64().unwrap_or(0)>0
@@ -909,3 +909,5 @@ pub async fn run(s:Arc<crate::App>){
 #[cfg(test)]mod v18_schedule_tests{use super::*;#[test]fn schedule_persists_without_removing_backlog(){let st=Store::open(std::path::Path::new(":memory:")).unwrap();assert_eq!(batch_schedule(&st).unwrap()["scheduled"],false);let w=json!({"start":"23:00","end":"04:00","timezone":"Europe/Rome","days":[1,2,3,4,5,6,7]});assert_eq!(save_batch_schedule(&st,&w).unwrap()["window"],w);assert!(save_batch_schedule(&st,&json!({"start":"bad"})).is_err());assert_eq!(batch_schedule(&st).unwrap()["window"],w);assert_eq!(save_batch_schedule(&st,&Value::Null).unwrap()["scheduled"],false);}}
 
 #[cfg(test)]mod v18_free_review_tests{use super::*;#[test]fn contradictions_must_be_supported_retained_candidates(){assert!(review_with_conflicts(&json!({"keep":[0],"conflict":[1]}),2).is_err());assert!(review_with_conflicts(&json!({"keep":[0]}),2).is_err());assert!(review_with_conflicts(&json!({"keep":[0],"conflict":[0,0]}),2).is_err());let(k,c)=review_with_conflicts(&json!({"keep":[0,1],"conflict":[1]}),2).unwrap();assert_eq!(k.len(),2);assert!(c.contains(&1));}}
+
+#[cfg(test)]mod economical_extraction_tests{use super::*;#[test]fn repair_is_limited_to_malformed_evidence_not_normal_provider_failure(){assert!(repairable_extraction("memory_invalid_output"));assert!(repairable_extraction("memory_invalid_evidence"));for code in ["provider_rate_limit","provider_timeout","provider_unavailable","provider_auth","provider_safety_block","provider_circuit_open","valid_empty","semantic_rejection"]{assert!(!repairable_extraction(code),"{code}");}}}

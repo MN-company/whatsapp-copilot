@@ -74,6 +74,7 @@ mod free_provider;
 mod model_benchmark;
 mod self_context;
 mod credentials;
+mod auth_headers;
 use anyhow::{Context,Result};
 use axum::{Router,Json,body::Bytes,extract::{State,Path,Query,Request},http::{StatusCode,header},middleware::{self,Next},response::{IntoResponse,Response},routing::{get,post}};
 use fs2::FileExt;
@@ -222,7 +223,7 @@ impl EventHandler for Observer {
     }
 }
 async fn auth(State(s):State<Arc<App>>,req:Request,next:Next)->Response {
-    let candidate=req.headers().get(header::AUTHORIZATION).and_then(|v|v.to_str().ok()).and_then(|v|v.strip_prefix("Bearer "));
+    let candidate=crate::auth_headers::bearer(req.headers());
     let expected=if matches!(req.uri().path(),"/mcp"|"/mcp/"|"/mcp/compact"|"/mcp/compact/"|"/mcp/adaptive"|"/mcp/adaptive/"|"/mcp/full"|"/mcp/full/"){&s.mcp_token}else{&s.token};
     let valid=candidate.is_some_and(|v| bool::from(v.as_bytes().ct_eq(expected.as_bytes())));
     if !valid {return StatusCode::UNAUTHORIZED.into_response();}
@@ -586,6 +587,12 @@ async fn audio_out(State(s):State<Arc<App>>,Path(id):Path<String>)->ApiResult<Re
 // A completed BotHandle is single-use; do not spawn another on the old client.
 fn main()->Result<()> {
     // Worker modes must precede all service initialization and telemetry.
+    if std::env::args().nth(1).as_deref()==Some("restore-file"){
+        let source=PathBuf::from(std::env::args().nth(2).context("provide an encrypted archive")?);
+        let dest=PathBuf::from(std::env::args().nth(3).context("provide a new restore directory")?);
+        println!("{}",external_backup::restore_file(&source,dest)?);
+        return Ok(())
+    }
     if std::env::args().nth(1).as_deref()==Some("document-sandbox-test"){return document_sandbox::self_test()}
     if std::env::args().nth(1).as_deref()==Some("document-qualification-test"){return documents::qualification_test()}
     if std::env::args().nth(1).as_deref()==Some("media-sandbox-test"){return media_sandbox::self_test()}

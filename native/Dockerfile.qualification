@@ -17,8 +17,8 @@ WORKDIR /src
 COPY native/ ./native/
 COPY sdk/ ./sdk/
 COPY dashboard/ ./dashboard/
-COPY scripts/qualify_v15_api.sh scripts/manage_integrators.py scripts/setup_v15.py ./scripts/
-COPY tests/test_integrators.py tests/test_v15_selfhost.py ./tests/
+COPY scripts/qualify_v15_api.sh scripts/manage_integrators.py scripts/setup_v15.py scripts/benchmark_v17_decisions.py scripts/v18_backup_pull.py ./scripts/
+COPY tests/test_integrators.py tests/test_v15_selfhost.py tests/test_v18_backup_pull.py ./tests/
 # Gemini-only qualification: no model checkpoint download or local inference dependency.
 RUN bash scripts/qualify_v15_api.sh
 COPY --from=dependency_scan /dependency-gate /dependency-gate

@@ -33,6 +33,8 @@ pub fn free_only_for(st:&Store)->Result<bool>{
  if cfg.is_null(){return Ok(free_only())}
  cfg["enabled"].as_bool().context("free_model_configuration_invalid")
 }
+pub fn hybrid_for(st:&Store)->Result<bool>{let cfg=st.dash_setting("v18_free_models")?;Ok(cfg["hybrid"]==true&&cfg["enabled"]!=true)}
+pub fn free_extraction_for(st:&Store)->Result<bool>{Ok(free_only_for(st)?||hybrid_for(st)?)}
 fn configured_candidates(v:&Value)->Result<Vec<FreeModel>>{
  let list=v.as_array().context("free candidate list required")?;ensure!(list.len()<=4,"benchmark model limit");
  let mut out=Vec::new();for row in list{let m=parse_candidate(row)?;ensure!(!out.contains(&m),"duplicate benchmark model");out.push(m);}Ok(out)
@@ -44,26 +46,30 @@ pub fn benchmark_models_for(st:&Store)->Result<Vec<FreeModel>>{
 }
 pub fn status(st:&Store)->Result<Value>{
  let cfg=st.dash_setting("v18_free_models")?;
- if cfg.is_null(){return Ok(json!({"revision":0,"enabled":free_only(),"candidates":benchmark_models()?.iter().map(|m|json!({"model":m.id,"provider":m.provider})).collect::<Vec<_>>(),"source":"server","qualification":"legacy","cost_hold":st.dash_setting("v18_free_provider_hold")?,"credential_revision":crate::credentials::revision("OPENROUTER_API_KEY")}))}
+ if cfg.is_null(){return Ok(json!({"revision":0,"enabled":free_only(),"hybrid":false,"candidates":benchmark_models()?.iter().map(|m|json!({"model":m.id,"provider":m.provider})).collect::<Vec<_>>(),"source":"server","qualification":"legacy","cost_hold":st.dash_setting("v18_free_provider_hold")?,"credential_revision":crate::credentials::revision("OPENROUTER_API_KEY")}))}
  let mut v=cfg;v["cost_hold"]=st.dash_setting("v18_free_provider_hold")?;v["source"]=json!("dashboard");v["credential_revision"]=json!(crate::credentials::revision("OPENROUTER_API_KEY"));Ok(v)
 }
 static CONFIG_LOCK:tokio::sync::Mutex<()>=tokio::sync::Mutex::const_new(());
-pub async fn configure(st:&Store,expected:i64,enabled:bool,candidates:&Value,extractor:&Value,reviewer:&Value)->Result<Value>{
+pub async fn configure(st:&Store,expected:i64,enabled:bool,hybrid:bool,candidates:&Value,extractor:&Value,reviewer:&Value)->Result<Value>{
+ ensure!(!(enabled&&hybrid),"memory provider modes are exclusive");
  let _guard=CONFIG_LOCK.lock().await;
  let old=st.dash_setting("v18_free_models")?;
  let revision=old["revision"].as_i64().unwrap_or(0);
  ensure!(revision==expected,"free_model_revision_conflict");
  let list=configured_candidates(candidates)?;
- let mut next=json!({"revision":revision.checked_add(1).context("revision overflow")?,"enabled":enabled,"candidates":list.iter().map(|m|json!({"model":m.id,"provider":m.provider})).collect::<Vec<_>>(),"extractor":null,"reviewer":null,"qualification":"synthetic_smoke_only"});
- if enabled{
+ let mut next=json!({"revision":revision.checked_add(1).context("revision overflow")?,"enabled":enabled,"hybrid":hybrid,"candidates":list.iter().map(|m|json!({"model":m.id,"provider":m.provider})).collect::<Vec<_>>(),"extractor":null,"reviewer":null,"qualification":"synthetic_smoke_only"});
+ if enabled||hybrid{
   ensure!(crate::credentials::var("OPENROUTER_API_KEY").is_ok(),"provider_auth");
-  let a=parse_candidate(extractor)?;let b=parse_candidate(reviewer)?;
-  ensure!(a.id!=b.id&&list.contains(&a)&&list.contains(&b),"independent_free_reviewer_required");
+  if hybrid{ensure!(crate::gemini_decisions::enabled(),"independent Gemini reviewer unavailable");}
+  let a=parse_candidate(extractor)?;ensure!(list.contains(&a),"free model not in candidate list");
+  let mut roles=vec![("extractor",a.clone(),extractor)];
+  if enabled{let b=parse_candidate(reviewer)?;ensure!(a.id!=b.id&&list.contains(&b),"independent_free_reviewer_required");roles.push(("reviewer",b,reviewer));}
   let key_revision=crate::credentials::revision("OPENROUTER_API_KEY");
-  for (role,m,input) in [("extractor",&a,extractor),("reviewer",&b,reviewer)]{
+  for (role,m,input) in roles{
    let run=input["run_id"].as_str().context("completed benchmark required")?;
-   crate::model_benchmark::qualify_free(st,m,run,key_revision)?;
-   next[role]=json!({"model":m.id,"provider":m.provider,"run_id":run,"qualified":true,"privacy_approved":true});
+   crate::model_benchmark::qualify_free(st,&m,run,key_revision)?;
+   let until=crate::model_benchmark::qualification_expiry(st,&m,run,key_revision)?;
+   next[role]=json!({"model":m.id,"provider":m.provider,"run_id":run,"qualified":true,"privacy_approved":true,"qualified_until_ms":until});
   }
   ensure!(key_revision==crate::credentials::revision("OPENROUTER_API_KEY"),"provider_credentials_changed");
   next["approved_credential_revision"]=json!(key_revision);
@@ -75,11 +81,20 @@ pub fn clear_cost_hold(st:&Store,expected:&Value)->Result<Value>{
  let current=st.dash_setting("v18_free_provider_hold")?;ensure!(!current.is_null()&&&current==expected,"free_model_revision_conflict");
  st.dash_save("v18_free_provider_hold",&Value::Null)?;Ok(json!({"cleared":true,"billing_verified":false}))
 }
+fn approved_memory_model(st:&Store,cfg:&Value,role:&str)->Result<FreeModel>{
+ let rev=crate::credentials::revision("OPENROUTER_API_KEY");ensure!(cfg["approved_credential_revision"].as_i64()==Some(rev),"free_provider_requalification_required");
+ let row=&cfg[role];let m=parse(row)?;ensure!(benchmark_models_for(st)?.contains(&m),"free_model_not_qualified");
+ let until=crate::model_benchmark::qualification_expiry(st,&m,row["run_id"].as_str().context("completed benchmark required")?,rev)?;ensure!(until>=chrono::Utc::now().timestamp_millis(),"benchmark expired");Ok(m)
+}
+pub fn extractor_for(st:&Store)->Result<FreeModel>{
+ if hybrid_for(st)?{ensure!(crate::gemini_decisions::enabled(),"independent Gemini reviewer unavailable");return approved_memory_model(st,&st.dash_setting("v18_free_models")?,"extractor")}
+ Ok(models_for(st)?.0)
+}
 pub fn models_for(st:&Store)->Result<(FreeModel,FreeModel)>{
  let cfg=st.dash_setting("v18_free_models")?;
  if cfg.is_null(){return models()}
  ensure!(cfg["enabled"]==true&&cfg["approved_credential_revision"].as_i64()==Some(crate::credentials::revision("OPENROUTER_API_KEY")),"free_provider_requalification_required");
- let a=parse(&cfg["extractor"])?;let b=parse(&cfg["reviewer"])?;
+ let a=approved_memory_model(st,&cfg,"extractor")?;let b=approved_memory_model(st,&cfg,"reviewer")?;
  ensure!(a.id!=b.id,"independent_free_reviewer_required");
  Ok((a,b))
 }
@@ -96,7 +111,6 @@ pub async fn configure_reactive(st:&Store,a:&Value)->Result<Value>{
  let enabled=a["enabled"].as_bool().context("enabled required")?;
  let mut next=json!({"revision":revision.checked_add(1).context("revision overflow")?,"enabled":enabled,"candidate":null,"chat_jids":[]});
  if enabled{
-  ensure!(st.v18_cost_status()?["configured"]==true,"monetary budget not configured");
   let m=parse_candidate(&a["candidate"])?;
   ensure!(benchmark_models_for(st)?.contains(&m),"free model not in candidate list");
   let revision=crate::credentials::revision("OPENROUTER_API_KEY");
@@ -119,7 +133,7 @@ pub async fn configure_reactive(st:&Store,a:&Value)->Result<Value>{
 pub fn reactive_model(st:&Store,chat:&str)->Result<Option<FreeModel>>{
  let cfg=reactive_status(st)?;
  if cfg["enabled"]!=true||!crate::autopilot::private_chat(chat)||!cfg["chat_jids"].as_array().is_some_and(|a|a.iter().any(|j|j==chat)){return Ok(None)}
- if cfg["credential_revision"].as_i64()!=Some(crate::credentials::revision("OPENROUTER_API_KEY"))||st.v18_cost_status()?["configured"]!=true||!st.dash_setting("v18_free_provider_hold")?.is_null(){return Ok(None)}
+ if cfg["credential_revision"].as_i64()!=Some(crate::credentials::revision("OPENROUTER_API_KEY"))||!st.dash_setting("v18_free_provider_hold")?.is_null(){return Ok(None)}
  let m=parse(&cfg["candidate"])?;
  if cfg["qualified_until_ms"].as_i64().is_none_or(|t|t<chrono::Utc::now().timestamp_millis())||!benchmark_models_for(st)?.contains(&m){return Ok(None)}
  let policy=st.policy(chat)?;if policy["confirmed_by_user"]!=true||policy["paused"]==true||policy["mode"]!="automatic"||policy["allow_freeform"]!=true||policy["legacy_review_required"]==true{return Ok(None)}
@@ -166,7 +180,7 @@ pub async fn generate(st:&Store,model:&FreeModel,request:&Value,kind:&str)->Resu
  ensure!(st.dash_setting("v18_free_provider_hold")?.is_null(),"provider_free_cost_unverified");
  let payload=body(model,request)?;
  let revision=crate::credentials::revision("OPENROUTER_API_KEY");
- if kind=="openrouter_free_memory"{let (a,b)=models_for(st)?;ensure!(model==&a||model==&b,"free_model_not_qualified");}
+ if kind=="openrouter_free_memory"{if hybrid_for(st)?{ensure!(model==&extractor_for(st)?,"free_model_not_qualified");}else{let (a,b)=models_for(st)?;ensure!(model==&a||model==&b,"free_model_not_qualified");}}
  let key=crate::credentials::var("OPENROUTER_API_KEY").context("provider_auth")?;
  ensure!(revision==crate::credentials::revision("OPENROUTER_API_KEY"),"provider_credentials_changed");
  let client=crate::provider_http::client()?;
@@ -181,6 +195,7 @@ pub async fn generate(st:&Store,model:&FreeModel,request:&Value,kind:&str)->Resu
  let r=reconciliation.and_then(|_|raw.and_then(|v|{ensure!(revision==crate::credentials::revision("OPENROUTER_API_KEY"),"provider_credentials_changed");parse_completion(model,&v)}));permit.finish(match &r{Ok(_)=>crate::provider_circuit::Outcome::Success,Err(e)=>crate::provider_circuit::classify(&e.to_string())});r
 }
 pub async fn memory_text(st:&Store,model:&str,request:&Value,review:bool)->Result<String>{
+ if hybrid_for(st)?{ensure!(!review,"independent Gemini reviewer unavailable");let extractor=extractor_for(st)?;ensure!(model==extractor.id,"free_model_not_qualified");return generate(st,&extractor,request,"openrouter_free_memory").await;}
  if free_only_for(st)?{
   let (extractor,reviewer)=models_for(st)?;
   ensure!(model==extractor.id,"free_model_not_qualified");
@@ -197,3 +212,5 @@ pub async fn memory_text(st:&Store,model:&str,request:&Value,review:bool)->Resul
  #[test]fn requests_pin_zero_price_privacy_and_no_fallback(){let r=body(&fixture(),&json!({"systemInstruction":{"parts":[{"text":"fixture instruction"}]},"contents":[{"parts":[{"text":"fixture evidence"}]}],"generationConfig":{"responseSchema":{"type":"OBJECT"}}})).unwrap();assert_eq!(r["provider"]["zdr"],true);assert_eq!(r["provider"]["data_collection"],"deny");assert_eq!(r["provider"]["allow_fallbacks"],false);assert_eq!(r["provider"]["max_price"]["completion"],0);assert_eq!(r["provider"]["only"][0],"fixture-provider");assert!(r.get("tools").is_none());}
  #[test]fn cost_unknown_wrong_model_and_invalid_output_never_pass(){let m=fixture();let mut v=json!({"model":"fixture/model","usage":{"cost":0},"choices":[{"finish_reason":"stop","message":{"content":"{\"memories\":[]}"}}]});assert!(parse_completion(&m,&v).is_ok());v["usage"]["cost"]=json!(0.01);assert!(parse_completion(&m,&v).is_err());v["usage"]["cost"]=Value::Null;assert!(parse_completion(&m,&v).is_err());v["usage"]["cost"]=json!(0);v["model"]=json!("another/model");assert!(parse_completion(&m,&v).is_err());}
 }
+
+#[cfg(test)]mod hybrid_mode_tests{use super::*;#[test]fn hybrid_is_distinct_from_free_only_and_default(){let st=Store::open(std::path::Path::new(":memory:")).unwrap();st.dash_save("v18_free_models",&json!({"enabled":false,"hybrid":true})).unwrap();assert!(free_extraction_for(&st).unwrap());assert!(!free_only_for(&st).unwrap());assert!(hybrid_for(&st).unwrap());assert!(extractor_for(&st).is_err());st.dash_save("v18_free_models",&json!({"enabled":true,"hybrid":false})).unwrap();assert!(free_only_for(&st).unwrap());assert!(!hybrid_for(&st).unwrap());}}

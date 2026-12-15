@@ -318,7 +318,7 @@ async fn choose(s:&App,client:&reqwest::Client,p:&Value,ctx:&Value,media:&Value,
         evidence["decision_tone"]=json!(tone);evidence["decision_max_bubbles"]=json!(bubbles);
         evidence["decision_intent"]=json!(super::gemini_decisions::winner(&answers["intent"]).unwrap_or("unknown"));
         complex_route=super::gemini_decisions::winner(&answers["complexity"])==Some("complex");
-        if complex_route&&models.len()>1{models.swap(0,1);}
+        // Complexity is advisory: never skip the economical first attempt.
         let action=routed_action(&answers,p,group);
         clarification_eligible=clarification_allowed(p,group,&answers,action)&&raw.is_none()&&media.as_array().is_none_or(|a|a.is_empty());
         if action=="guarded_reply"{guarded_evidence(&mut evidence);agenda=None;}
@@ -383,7 +383,6 @@ async fn choose(s:&App,client:&reqwest::Client,p:&Value,ctx:&Value,media:&Value,
         if let Some(m)=super::free_provider::reactive_model(&s.store,chat)?{let id=super::free_provider::route_id(&m);models=super::provider_http::routed_text_models(&s.store,"autopilot",Some(&id))?;}
     }
     ensure!(!models.is_empty(),"provider_route_unqualified");
-    let repair_model=if explicit_model.is_none(){models.iter().find(|m|!m.starts_with("openrouter:")&&!m.contains("lite")).cloned().or_else(||models.iter().find(|m|!m.starts_with("openrouter:")).cloned())}else{None};
     let task=if group{format!("{REPLY_TASK}\nGROUP RULES: You are Bea, the assistant, in a multi-participant group. The latest text was explicitly addressed to the owner via a WhatsApp mention (including exact rendered account mention) or quoted owner message. That is not itself a reason to answer. Use speaker labels, never confuse participants or answer questions intended for someone else. Skip banter, acknowledgments, or unclear targets. Use only visible group conversation evidence and owner-approved facts explicitly granted to this exact group. If verified_day_summary is present, use only its coarse availability; never reveal calendar names, reasons, titles or locations. No other chats, private facts, personal commitments or sensitive disclosures. Do not impersonate the owner or make promises. Reply only when useful, with one short text bubble; otherwise skip or needs_owner.")}else if decision_route.as_deref()==Some("guarded_reply"){format!("{REPLY_TASK}\nGUARDED CONVERSATIONAL FALLBACK: The first classifier was unsure. Attempt one short, relevant, low-risk conversational response using only the recent exact-chat exchange and authorized media. Prefer a neutral acknowledgment, general advice, or a specific clarification over asking the owner. Never claim owner feelings, activities, plans or availability; never accept an invitation, make a promise, reveal private information, retrieve secrets, use recalled facts, or execute an action. Respect the exact scope. If no safe useful response exists, return needs_owner; if the exchange is closed, return skip. Do not invent details or give unsafe advice.")}else{REPLY_TASK.to_owned()};
     let mut body=json!({"systemInstruction":{"parts":[{"text":crate::agent::prompt(&task)}]},"contents":[{"parts":[{"text":evidence.to_string()}]}],"generationConfig":null});
     let mut failure=anyhow::anyhow!("provider_empty_output");
@@ -410,9 +409,8 @@ async fn choose(s:&App,client:&reqwest::Client,p:&Value,ctx:&Value,media:&Value,
         let result=async{
             let mut quality_repair:Option<&'static str>=None;
             for _ in 0..3{
-                // Most simple replies use the configured primary. A failed
-                // quality check can use the configured stronger fallback.
-                let current_model=if quality_repair.is_some(){repair_model.as_ref().unwrap_or(model)}else{model};
+                // Repair on the same model. A higher tier is eligible only after a retryable failure.
+                let current_model=model;
                 body["generationConfig"]=super::provider_http::generation_config(current_model,true);
                 body["generationConfig"]["maxOutputTokens"]=json!(if current_model.contains("lite"){1024}else{2048});
                 let can_lookup=calendar_allowed&&agenda.is_none()&&decision_route.is_none();
@@ -494,7 +492,7 @@ async fn choose(s:&App,client:&reqwest::Client,p:&Value,ctx:&Value,media:&Value,
                 let mut x=x;
                 // At most one extra inference, and leave capacity for independent
                 // support review. No retry after an explicit safety or scope refusal.
-                if clarification_eligible&&!clarification_retried&&agenda.is_none()&&provider_calls<=2
+                if clarification_eligible&&!current_model.starts_with("openrouter:")&&!clarification_retried&&agenda.is_none()&&provider_calls<=2
                     &&x["decision"]=="needs_owner"&&x["reason"]=="uncertain"{
                     clarification_retried=true;
                     guarded_evidence(&mut evidence);
@@ -510,9 +508,10 @@ async fn choose(s:&App,client:&reqwest::Client,p:&Value,ctx:&Value,media:&Value,
                     super::reply_quality::normalize_text_decision(&mut x,ctx,p["mode"]=="automatic")?;
                 }
                 x["model"]=json!(current_model);
+                x["generation_route"]=json!(if current_model.starts_with("openrouter:"){"qualified_free"}else if attempt==0{"economy_primary"}else{"retryable_fallback"});
                 if calendar_allowed&&x["decision"]=="reply"{
                     if let Some(code)=super::reply_quality::issue(x["reply"].as_str().unwrap_or(""),agenda.as_ref(),ctx){
-                        if quality_repair.is_none(){
+                        if quality_repair.is_none()&&!current_model.starts_with("openrouter:"){
                             // One bounded repair, reusing the authorized evidence and model.
                             // No new action, disclosure permission, or WhatsApp dispatch.
                             if !simulation{ensure!(s.store.policy(chat)?==*p&&!s.store.pause()?&&s.store.context_matches(chat,&ctx["context_fingerprint"])?,"stale context");}

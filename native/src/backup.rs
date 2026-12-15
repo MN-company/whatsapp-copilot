@@ -98,13 +98,21 @@ pub fn create(root:&Path)->Result<Value>{
 pub fn status(root:&Path)->Result<Value>{
     let dir=root.join("backups");let manifest=dir.join("latest.json");
     if !manifest.is_file(){return Ok(json!({"status":"not_created","verified_copy_present":false,"off_volume":false}))}
-    let mut v:Value=serde_json::from_slice(&fs::read(manifest)?)?;
-    let n=v["snapshot"].as_str().context("invalid snapshot")?;ensure!(n.starts_with("snapshot-")&&n[9..].bytes().all(|b|b.is_ascii_digit()),"invalid snapshot");
+    let mut v:Value=serde_json::from_slice(&fs::read(&manifest)?)?;
+    let n=v["snapshot"].as_str().context("invalid snapshot")?;ensure!(n.starts_with("snapshot-")&&n.len()>9&&n[9..].bytes().all(|b|b.is_ascii_digit()),"invalid snapshot");
     let files=v["files"].as_array().context("invalid manifest")?;
-    let present=files.len()==2&&files.iter().all(|f|{
-        let name=f["name"].as_str().unwrap_or("");if !["copilot-rust.db","whatsapp-rust.db"].contains(&name){return false}
-        let p=dir.join(n).join(name);fs::symlink_metadata(&p).is_ok_and(|m|m.is_file()&&Some(m.len())==f["bytes"].as_u64())&&digest(&p).is_ok_and(|h|f["sha256"].as_str()==Some(h.as_str()))
-    });
+    let snapshot_dir=dir.join(n);
+    let present=fs::symlink_metadata(&dir).is_ok_and(|m|m.is_dir())
+        &&fs::symlink_metadata(&manifest).is_ok_and(|m|m.is_file())
+        &&fs::symlink_metadata(&snapshot_dir).is_ok_and(|m|m.is_dir())
+        &&files.len()==2&&["copilot-rust.db","whatsapp-rust.db"].iter().all(|name|{
+            let mut matching=files.iter().filter(|f|f["name"].as_str()==Some(*name));
+            let Some(f)=matching.next()else{return false};
+            if matching.next().is_some(){return false}
+            let p=snapshot_dir.join(name);
+            fs::symlink_metadata(&p).is_ok_and(|m|m.is_file()&&Some(m.len())==f["bytes"].as_u64())
+                &&digest(&p).is_ok_and(|h|f["sha256"].as_str()==Some(h.as_str()))
+        });
     v["verified_copy_present"]=json!(present);v["verified_at_creation"]=json!(true);v["hash_rechecked_on_status"]=json!(true);if !present{v["status"]=json!("snapshot_missing_or_changed");}crate::external_backup::decorate(root,&mut v);Ok(v)
 }
 #[cfg(test)]mod tests{use super::*;#[test]fn offline_snapshot(){let root=std::env::temp_dir().join(format!("v12-backup-{}",std::process::id()));let _=fs::remove_dir_all(&root);fs::create_dir(&root).unwrap();for n in ["copilot-rust.db","whatsapp-rust.db"]{let mut c=SqliteConnection::establish(root.join(n).to_str().unwrap()).unwrap();sql_query("CREATE TABLE t(id INTEGER)").execute(&mut c).unwrap();}assert_eq!(create(&root).unwrap()["verified_copy_present"],true);assert_eq!(status(&root).unwrap()["verified_copy_present"],true);let v=status(&root).unwrap();let p=root.join("backups").join(v["snapshot"].as_str().unwrap()).join("copilot-rust.db");let mut data=fs::read(&p).unwrap();data[0]^=1;fs::write(&p,data).unwrap();assert_eq!(status(&root).unwrap()["verified_copy_present"],false);fs::remove_dir_all(root).unwrap();}}
@@ -120,3 +128,29 @@ pub fn status(root:&Path)->Result<Value>{
 }}
 
 #[cfg(test)]mod external_schedule_tests{use super::*;#[test]fn restart_respects_verified_six_hour_window(){let now=chrono::Utc::now();let v=json!({"off_volume":true,"external_restore_tested":true,"external_active_key_verified":true,"external_created_at":(now-chrono::Duration::hours(5)).to_rfc3339()});assert_eq!(external_remaining(&v,now),Some(3600));assert_eq!(external_remaining(&v,now+chrono::Duration::hours(1)),None);let mut bad=v;bad["external_active_key_verified"]=json!(false);assert_eq!(external_remaining(&bad,now),None);}}
+
+#[cfg(test)]
+mod manifest_regression_tests{
+    use super::*;
+    #[test]
+    fn rejects_duplicate_missing_and_symlinked_snapshot_entries(){
+        let root=tempfile::tempdir().unwrap();
+        for n in ["copilot-rust.db","whatsapp-rust.db"]{
+            let mut c=SqliteConnection::establish(root.path().join(n).to_str().unwrap()).unwrap();
+            sql_query("CREATE TABLE t(id INTEGER)").execute(&mut c).unwrap();
+        }
+        let good=create(root.path()).unwrap();
+        let dir=root.path().join("backups");
+        let p=dir.join("latest.json");
+        let mut bad=good.clone();
+        bad["files"][1]=bad["files"][0].clone();
+        fs::write(&p,serde_json::to_vec(&bad).unwrap()).unwrap();
+        assert_eq!(status(root.path()).unwrap()["verified_copy_present"],false);
+        fs::write(&p,serde_json::to_vec(&good).unwrap()).unwrap();
+        let snapshot=dir.join(good["snapshot"].as_str().unwrap());
+        let relocated=dir.join("relocated");
+        fs::rename(&snapshot,&relocated).unwrap();
+        std::os::unix::fs::symlink(&relocated,&snapshot).unwrap();
+        assert_eq!(status(root.path()).unwrap()["verified_copy_present"],false);
+    }
+}

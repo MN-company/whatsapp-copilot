@@ -23,7 +23,7 @@ fn config(s:&App)->Option<Config>{
     Some(Config{token,owner,origin,writes:std::env::var("V12_CLIENT_WRITES").as_deref()==Ok("1")})
 }
 fn valid_origin(headers:&HeaderMap,config:&Config)->bool{
-    headers.get(header::ORIGIN).map_or(true,|v|v.to_str().ok()==Some(config.origin.as_str()))
+    crate::auth_headers::origin_matches(headers,&config.origin,false)
 }
 fn reply(status:StatusCode,data:Value,origin:Option<&str>)->Response{
     let mut res=(status,Json(data)).into_response();
@@ -120,7 +120,7 @@ async fn handle(State(s):State<Arc<App>>,headers:HeaderMap,Json(q):Json<ClientRe
     let Some(c)=config(&s) else{return denied(StatusCode::NOT_FOUND,None)};
     if !valid_origin(&headers,&c){return denied(StatusCode::FORBIDDEN,None)}
     let origin=Some(c.origin.as_str());
-    let valid=headers.get(header::AUTHORIZATION).and_then(|v|v.to_str().ok()).and_then(|v|v.strip_prefix("Bearer "))
+    let valid=crate::auth_headers::bearer(&headers)
         .is_some_and(|v|bool::from(v.as_bytes().ct_eq(c.token.as_bytes())));
     if !valid{return denied(StatusCode::UNAUTHORIZED,origin)}
     let Ok(owner)=q.owner_jid.parse::<Jid>() else{return denied(StatusCode::FORBIDDEN,origin)};
