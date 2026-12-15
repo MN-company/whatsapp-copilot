@@ -13,4 +13,4 @@ for(const slug of ['memory','autopilot','decisions','guardian','rest-sdk','voice
 for(const t of c.tools)assert.ok(!/\bV1[1-6]\b/i.test(t.description),t.name);
 console.log('Native catalog equality, release version, agent manifest and expanded guides verified');
 
-assert.equal(m.version,'18.0.0-alpha.1');assert.ok(read('docs/release.md').includes('407'));assert.ok(!/\bV17 is a release candidate\b|\bInstall Bea V17\b|\bInstallare Bea V17\b/.test(read('llms-full.txt')));
+assert.equal(m.version,'18.0.0-alpha.1');assert.ok(read('docs/release.md').includes('409'));assert.ok(!/\bV17 is a release candidate\b|\bInstall Bea V17\b|\bInstallare Bea V17\b/.test(read('llms-full.txt')));

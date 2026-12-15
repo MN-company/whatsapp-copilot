@@ -1,13 +1,13 @@
 # V18.0.0-alpha.1 — development candidate
 
-The public main branch contains the V18 native Rust backend, owner dashboard, installer and SDKs. The matching source revision passed isolated Railway qualification with 407 Rust tests and zero failures. The public code snapshot passed fast, native and security GitHub Actions jobs. These are build and regression results, not full production certification.
+The public main branch contains the V18 native Rust backend, owner dashboard, installer and SDKs. The matching source revision passed isolated Railway qualification with 409 Rust tests and zero failures. The public code snapshot passed fast, native and security GitHub Actions jobs. These are build and regression results, not full production certification.
 
 ## What's included
 
 - Owner-controlled credential vault and calendar selection.
 - Economy-first model routing, bounded monetary reservations and optional qualified free-model extraction with independent review.
 - Self-chat commands, local projects, group memory review and declarative extensions.
-- Independent encrypted backup pull, authenticated offline restore and stricter HTTP authentication and backup validation.
+- Independent encrypted backup pull, authenticated offline restore and stricter HTTP authentication, memory permission revocation and backup validation.
 
 ## Acceptance gates still open
 
