@@ -45,7 +45,12 @@ def configuration(domain, api_key, setup_hash):
         "V12_ENABLE_GEMINI": "1" if api_key else "0",
         "V15_BEA_MICRO_ENABLED": "0",
         "V15_BEA_MICRO_GATEWAY_BYPASS": "0",
-        "V15_SYSTEM1_SHADOW": "1",
+        "V15_SYSTEM1_SHADOW": "0",
+        "V15_BEA_CONTEXT_ENABLED": "0",
+        "V17_MEMORY_RETROSPECTIVE_PROVIDER": "0",
+        "V16_GEMINI_DECISIONS": "1" if api_key else "0",
+        "V18_VAULT_KEY": secrets.token_hex(32),
+        "WACOPILOT_PASSKEYS": "1",
         "V12_BACKUP_KEY": secrets.token_hex(32),
     }
     if api_key:

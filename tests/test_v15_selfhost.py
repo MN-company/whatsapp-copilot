@@ -12,9 +12,12 @@ class FreshInstall(unittest.TestCase):
     def test_isolation_and_safe_defaults(self):
         a = setup.configuration("bea.example.test", "", setup.grant(100)[1])
         b = setup.configuration("other.example.test", "", setup.grant(100)[1])
-        for key in ("V12_OPERATOR_TOKEN", "COPILOT_MCP_TOKEN", "V12_BACKUP_KEY"):
+        for key in ("V12_OPERATOR_TOKEN", "COPILOT_MCP_TOKEN", "V12_BACKUP_KEY", "V18_VAULT_KEY"):
             self.assertNotEqual(a[key], b[key])
         self.assertNotEqual(a["V12_OPERATOR_TOKEN"], a["COPILOT_MCP_TOKEN"])
+        self.assertNotEqual(a["V12_BACKUP_KEY"], a["V18_VAULT_KEY"])
+        self.assertEqual(len(a["V18_VAULT_KEY"]), 64)
+        self.assertEqual(a["WACOPILOT_PASSKEYS"], "1")
         for key in ("V12_ENABLE_WRITES", "V12_ENABLE_AUTOPILOT", "V12_AUTO_ANSWER", "V15_BEA_MICRO_ENABLED"):
             self.assertEqual(a[key], "0")
         self.assertEqual(a["V14_GUARDIAN_RECOVERY"], "1")

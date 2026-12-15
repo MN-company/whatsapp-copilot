@@ -1,6 +1,6 @@
 # V18 candidate — qualification and configuration
 
-Source revision: `e1d3eaf01d66c813d7e259978d4b69504a51b4b7`. Native package version 18.0.0-alpha.1. Isolated qualification build succeeded with 406 native Rust tests, 0 failures, dashboard bundle/contracts, SDK checks and the configured source/dependency gates. Public SDK package metadata remains alpha.2; no new registry upload is claimed. This candidate is not a production or stable certification.
+Source revision: `35251e35eb0b1458856cd19ff3e1551045e8dc3a`. The preceding security revision passed 406 native tests. This candidate adds strict manifest input checks and the self-host installer correction; exact revision qualification is pending. Native package version 18.0.0-alpha.1. The preceding revision passed the dashboard bundle/contracts, SDK checks and configured source/dependency gates. Public SDK package metadata remains alpha.2; no new registry upload is claimed. This candidate is not a production or stable certification.
 
 ## Configuration
 
@@ -20,3 +20,5 @@ OpenRouter is opt-in. The free adapter pins exact model/provider, zero prices, n
 Invoice reconciliation is optional and is not a release gate. This document certifies only isolated qualification; actual production deployment and real-account acceptance are separate gates.
 
 See [Ransomware recovery](V18-RANSOMWARE-RECOVERY.md) and [Security policy](../SECURITY.md) for independent encrypted backups, offline restore and release security gates.
+
+The installer now generates an independent vault key, enables passkeys, disables retired local decision modes and leaves retrospective provider processing disabled by default.

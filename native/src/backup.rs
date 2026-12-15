@@ -12,7 +12,11 @@ pub(crate) fn verify(p:&Path)->Result<()>{
     let rows=sql_query("PRAGMA integrity_check").load::<Integrity>(&mut c)?;
     ensure!(rows.len()==1&&rows[0].integrity_check=="ok","integrity check failed");Ok(())
 }
-fn digest(p:&Path)->Result<String>{let mut f=fs::File::open(p)?;let mut h=Sha256::new();let mut b=[0u8;65536];loop{let n=f.read(&mut b)?;if n==0{break}h.update(&b[..n]);}Ok(format!("{:x}",h.finalize()))}
+fn open_regular(p:&Path)->Result<fs::File>{
+    let f=OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(p)?;
+    ensure!(f.metadata()?.is_file(),"backup input must be a regular file");Ok(f)
+}
+fn digest(p:&Path)->Result<String>{let mut f=open_regular(p)?;let mut h=Sha256::new();let mut b=[0u8;65536];loop{let n=f.read(&mut b)?;if n==0{break}h.update(&b[..n]);}Ok(format!("{:x}",h.finalize()))}
 static SNAPSHOT_LOCK:tokio::sync::Mutex<()>=tokio::sync::Mutex::const_new(());
 pub async fn online(root:std::path::PathBuf)->Result<Value>{
     let guard=SNAPSHOT_LOCK.try_lock().context("backup already running")?;
@@ -71,12 +75,14 @@ pub async fn scheduled(root:std::path::PathBuf,guardian:std::sync::Arc<crate::gu
     }
 }
 pub fn create(root:&Path)->Result<Value>{
-    let dir=root.join("backups");fs::create_dir_all(&dir)?;fs::set_permissions(&dir,fs::Permissions::from_mode(0o700))?;
+    let dir=root.join("backups");fs::create_dir_all(&dir)?;
+    ensure!(fs::symlink_metadata(&dir)?.is_dir(),"backup directory must not be a symlink");
+    fs::set_permissions(&dir,fs::Permissions::from_mode(0o700))?;
     let name=format!("snapshot-{}",chrono::Utc::now().timestamp_millis());let tmp=dir.join(&name);fs::create_dir(&tmp)?;fs::set_permissions(&tmp,fs::Permissions::from_mode(0o700))?;
     let result=(||->Result<Value>{
         let mut files=Vec::new();
         for n in ["copilot-rust.db","whatsapp-rust.db"]{
-            let source=root.join(n);ensure!(source.is_file(),"required database unavailable");let src=source.to_str().context("invalid path")?;
+            let source=root.join(n);ensure!(fs::symlink_metadata(&source).is_ok_and(|m|m.is_file()),"required regular database unavailable");let src=source.to_str().context("invalid path")?;
             ensure!(!src.contains(['?','#','%']),"unsupported path");
             let out=tmp.join(n);
             let mut c=SqliteConnection::establish(&format!("file:{src}?mode=ro"))?;
@@ -97,8 +103,22 @@ pub fn create(root:&Path)->Result<Value>{
 }
 pub fn status(root:&Path)->Result<Value>{
     let dir=root.join("backups");let manifest=dir.join("latest.json");
-    if !manifest.is_file(){return Ok(json!({"status":"not_created","verified_copy_present":false,"off_volume":false}))}
-    let mut v:Value=serde_json::from_slice(&fs::read(&manifest)?)?;
+    let unavailable=||json!({"status":"not_created","verified_copy_present":false,"off_volume":false});
+    match fs::symlink_metadata(&dir){
+        Ok(m)=>ensure!(m.is_dir(),"invalid backup directory"),
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(unavailable()),
+        Err(e)=>return Err(e.into()),
+    }
+    let f=match open_regular(&manifest){
+        Ok(f)=>f,
+        Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|x|x.kind()==std::io::ErrorKind::NotFound)=>return Ok(unavailable()),
+        Err(e)=>return Err(e),
+    };
+    const MANIFEST_MAX:u64=16_384;
+    ensure!(f.metadata()?.len()<=MANIFEST_MAX,"oversized backup manifest");
+    let mut data=Vec::new();f.take(MANIFEST_MAX+1).read_to_end(&mut data)?;
+    ensure!(data.len() as u64<=MANIFEST_MAX,"oversized backup manifest");
+    let mut v:Value=serde_json::from_slice(&data)?;
     let n=v["snapshot"].as_str().context("invalid snapshot")?;ensure!(n.starts_with("snapshot-")&&n.len()>9&&n[9..].bytes().all(|b|b.is_ascii_digit()),"invalid snapshot");
     let files=v["files"].as_array().context("invalid manifest")?;
     let snapshot_dir=dir.join(n);
@@ -152,5 +172,31 @@ mod manifest_regression_tests{
         fs::rename(&snapshot,&relocated).unwrap();
         std::os::unix::fs::symlink(&relocated,&snapshot).unwrap();
         assert_eq!(status(root.path()).unwrap()["verified_copy_present"],false);
+    }
+}
+
+#[cfg(test)]
+mod manifest_input_tests{
+    use super::*;
+    #[test]fn refuses_symlinks_nonregular_and_oversized_manifest_before_parsing(){
+        let root=tempfile::tempdir().unwrap();
+        let outside=tempfile::tempdir().unwrap();
+        let dir=root.path().join("backups");
+        std::os::unix::fs::symlink(outside.path(),&dir).unwrap();
+        assert!(status(root.path()).is_err());
+        assert!(create(root.path()).is_err());
+        fs::remove_file(&dir).unwrap();
+        fs::create_dir(&dir).unwrap();
+        let p=dir.join("latest.json");
+        let target=outside.path().join("manifest");
+        fs::write(&target,b"{}").unwrap();
+        std::os::unix::fs::symlink(&target,&p).unwrap();
+        assert!(status(root.path()).is_err());
+        fs::remove_file(&p).unwrap();
+        fs::create_dir(&p).unwrap();
+        assert!(status(root.path()).is_err());
+        fs::remove_dir(&p).unwrap();
+        fs::write(&p,vec![b' ';16_385]).unwrap();
+        assert!(status(root.path()).is_err());
     }
 }

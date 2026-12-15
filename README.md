@@ -25,7 +25,7 @@ See [V18 release and setup notes](docs/V18-RELEASE.md). The installer generates 
 
 ## Qualification
 
-The matched native candidate passed the isolated Railway qualification build, including 406 Rust tests, SDK/JavaScript checks and source/dependency scans. This is not a certification of live WhatsApp delivery, complete remote history, provider accuracy, device notification receipt, or actual voice calls. No stable release or public image is claimed.
+The preceding candidate passed the isolated Railway qualification build, including 406 Rust tests, SDK/JavaScript checks and source/dependency scans. Exact qualification of the installer and backup-input follow-up is pending. This is not a certification of live WhatsApp delivery, complete remote history, provider accuracy, device notification receipt, or actual voice calls. No stable release or public image is claimed.
 
 The REST v1 SDK clients retain their independent public alpha.2 package versions and MIT licenses. The native source is distributed for inspection under the existing source policy, not a new open-source license grant. See [LICENSE](LICENSE). Bea is unofficial and not affiliated with Meta; account and compatibility risks apply. External AI processing needs separate authorization.
 
