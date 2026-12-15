@@ -44,9 +44,15 @@ fn manifest(root:&Path,v:&Value)->Result<Vec<u8>>{
     ensure!(metadata.len()<=16384,"metadata limit");
     let mut out=Vec::new();out.extend((metadata.len()as u32).to_be_bytes());out.extend(metadata);
     for n in FILES{
-        let p=root.join("backups").join(snap).join(n);let size=fs::metadata(&p)?.len();
-        ensure!(size<=MAX as u64&&out.len().saturating_add(size as usize).saturating_add(8)<=MAX,"backup size limit");
-        let bytes=fs::read(p)?;ensure!(bytes.len()as u64==size,"snapshot changed");
+        let dir=root.join("backups");
+        ensure!(fs::symlink_metadata(&dir)?.file_type().is_dir()&&fs::symlink_metadata(dir.join(snap))?.file_type().is_dir(),"invalid snapshot directory");
+        let p=dir.join(snap).join(n);
+        let file=OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(p)?;
+        let metadata=file.metadata()?;let size=metadata.len();
+        ensure!(metadata.is_file()&&size<=MAX as u64&&out.len().saturating_add(size as usize).saturating_add(8)<=MAX,"backup size limit");
+        use std::io::Read;
+        let mut bytes=Vec::new();file.take(size+1).read_to_end(&mut bytes)?;
+        ensure!(bytes.len()as u64==size,"snapshot changed");
         let f=v["files"].as_array().context("manifest files")?.iter().find(|f|f["name"]==n).context("manifest file")?;
         ensure!(f["bytes"].as_u64()==Some(size)&&f["sha256"].as_str()==Some(hash(&bytes).as_str()),"snapshot hash mismatch");
         out.extend(size.to_be_bytes());out.extend(bytes);
@@ -137,7 +143,19 @@ impl S3{
         let mut out=Vec::new();while let Some(chunk)=r.chunk().await?{ensure!(out.len()+chunk.len()<=MAX+64,"remote size limit");out.extend(chunk);}Ok(Some(out))
     }
 }
-fn proof(root:&Path)->Option<Value>{serde_json::from_slice(&fs::read(root.join("backups/external.json")).ok()?).ok()}
+fn proof(root:&Path)->Option<Value>{
+    use std::io::Read;
+    let dir=root.join("backups");
+    if !fs::symlink_metadata(&dir).ok()?.file_type().is_dir(){return None}
+    let file=OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(dir.join("external.json")).ok()?;
+    let m=file.metadata().ok()?;
+    if !m.is_file()||m.len()>16384{return None}
+    let mut raw=Vec::new();file.take(16385).read_to_end(&mut raw).ok()?;
+    if raw.len()>16384||raw.len() as u64!=m.len(){return None}
+    let v:Value=serde_json::from_slice(&raw).ok()?;
+    if v["verified"]!=true||v["application_restore_tested"]!=true||v["slot"].as_u64().is_none_or(|x|x>=2)||v["ciphertext_sha256"].as_str().is_none_or(|x|x.len()!=64||!x.bytes().all(|b|b.is_ascii_hexdigit()))||v["created_at"].as_str().and_then(|x|chrono::DateTime::parse_from_rfc3339(x).ok()).is_none()||v["verified_at"].as_str().and_then(|x|chrono::DateTime::parse_from_rfc3339(x).ok()).is_none(){return None}
+    Some(v)
+}
 pub fn decorate(root:&Path,v:&mut Value){
     v["external_configured"]=json!(S3::configured());
     if let Some(p)=proof(root){
@@ -244,21 +262,39 @@ fn restore_file_with_keys(source:&Path,dest:PathBuf,active:&[u8;32],legacy:Optio
     let plain=restore_decrypt(sealed,active,legacy)?;
     restore_archive(&plain,&dest)
 }
+type RecoveryCandidate=(chrono::DateTime<chrono::FixedOffset>,usize,Vec<u8>);
+fn restore_candidates(mut candidates:Vec<RecoveryCandidate>,dest:&Path)->Result<Value>{
+    ensure!(!candidates.is_empty(),"no authenticated external backup");
+    candidates.sort_by(|a,b|b.0.cmp(&a.0));
+    let mut rejected=0;
+    for (_,slot,plain) in candidates{
+        match restore_archive(&plain,dest){
+            Ok(mut v)=>{v["restored_slot"]=json!(slot);v["newer_candidates_rejected"]=json!(rejected);return Ok(v)}
+            Err(_)=>{
+                // Never remove or reuse a destination we cannot prove empty.
+                ensure!(!dest.exists(),"restore destination unavailable after failed attempt");
+                rejected+=1;
+            }
+        }
+    }
+    bail!("no authenticated external backup passed application restore")
+}
 pub async fn restore_latest(dest:PathBuf)->Result<Value>{
     let dest=restore_destination(dest)?;
-    let s3=S3::new()?;let k=key()?;let legacy=if key_generation()=="v2"{read_key("V12_BACKUP_KEY").ok()}else{None};let mut best:Option<(chrono::DateTime<chrono::FixedOffset>,Vec<u8>)>=None;
+    let s3=S3::new()?;let k=key()?;let legacy=if key_generation()=="v2"{read_key("V12_BACKUP_KEY").ok()}else{None};
+    let mut candidates=Vec::with_capacity(2);
     for slot in 0..2{
         if let Ok(Some(v))=s3.get(slot).await{
             if let Ok(plain)=restore_decrypt(v,&k,legacy.as_ref()){
                 if let Ok((meta,_))=unpack(&plain){
-                    let t=chrono::DateTime::parse_from_rfc3339(meta["created_at"].as_str().context("archive time")?)?;
-                    if best.as_ref().is_none_or(|(old,_)|t>*old){best=Some((t,plain));}
+                    if let Some(t)=meta["created_at"].as_str().and_then(|s|chrono::DateTime::parse_from_rfc3339(s).ok()){
+                        candidates.push((t,slot,plain));
+                    }
                 }
             }
         }
     }
-    let (_,plain)=best.context("no authenticated external backup")?;
-    restore_archive(&plain,&dest)
+    restore_candidates(candidates,&dest)
 }
 #[cfg(test)]mod tests{
     use super::*;
@@ -330,5 +366,31 @@ mod independent_restore_tests{
         let bad=root.path().join("bad");
         assert!(restore_file_with_keys(&src,bad.clone(),&k,None).is_err());
         assert!(!bad.exists());
+    }
+}
+
+#[cfg(test)]mod restore_fallback_tests{
+    use super::*;
+    use diesel::{Connection,RunQueryDsl,SqliteConnection,sql_query};
+    #[test]fn newest_authenticated_but_unusable_archive_falls_back_to_older(){
+        let root=tempfile::tempdir().unwrap();
+        for n in FILES{let mut c=SqliteConnection::establish(root.path().join(n).to_str().unwrap()).unwrap();sql_query("CREATE TABLE fixture(id INTEGER)").execute(&mut c).unwrap();}
+        let v=backup::create(root.path()).unwrap();
+        let good=manifest(root.path(),&v).unwrap();
+        let bad_files=[b"not a database".as_slice(),b"not a database".as_slice()];
+        let meta=json!({"snapshot":"snapshot-999","format":1,"created_at":"2099-12-01T10:00:00Z","files":FILES.iter().zip(bad_files).map(|(n,b)|json!({"name":n,"bytes":b.len(),"sha256":hash(b)})).collect::<Vec<_>>()});
+        let metadata=serde_json::to_vec(&meta).unwrap();let mut bad=Vec::new();bad.extend((metadata.len() as u32).to_be_bytes());bad.extend(metadata);
+        for b in bad_files{bad.extend((b.len() as u64).to_be_bytes());bad.extend(b);}
+        assert!(unpack(&bad).is_ok());
+        let newer=chrono::DateTime::parse_from_rfc3339(meta["created_at"].as_str().unwrap()).unwrap();
+        let older=chrono::DateTime::parse_from_rfc3339(v["created_at"].as_str().unwrap()).unwrap();
+        let dest=root.path().join("restore");
+        let result=restore_candidates(vec![(older,0,good),(newer,1,bad)],&dest).unwrap();
+        assert_eq!(result["restored_slot"],0);assert_eq!(result["newer_candidates_rejected"],1);assert_eq!(result["application_restore_tested"],true);
+    }
+    #[test]fn malformed_or_special_file_proof_is_not_trusted(){
+        let root=tempfile::tempdir().unwrap();let dir=root.path().join("backups");fs::create_dir(&dir).unwrap();
+        let p=dir.join("external.json");fs::write(&p,vec![b'x';16385]).unwrap();assert!(proof(root.path()).is_none());fs::remove_file(&p).unwrap();
+        fs::write(root.path().join("fixture"),b"{}").unwrap();std::os::unix::fs::symlink(root.path().join("fixture"),&p).unwrap();assert!(proof(root.path()).is_none());
     }
 }

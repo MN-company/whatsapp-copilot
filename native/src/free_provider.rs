@@ -214,3 +214,14 @@ pub async fn memory_text(st:&Store,model:&str,request:&Value,review:bool)->Resul
 }
 
 #[cfg(test)]mod hybrid_mode_tests{use super::*;#[test]fn hybrid_is_distinct_from_free_only_and_default(){let st=Store::open(std::path::Path::new(":memory:")).unwrap();st.dash_save("v18_free_models",&json!({"enabled":false,"hybrid":true})).unwrap();assert!(free_extraction_for(&st).unwrap());assert!(!free_only_for(&st).unwrap());assert!(hybrid_for(&st).unwrap());assert!(extractor_for(&st).is_err());st.dash_save("v18_free_models",&json!({"enabled":true,"hybrid":false})).unwrap();assert!(free_only_for(&st).unwrap());assert!(!hybrid_for(&st).unwrap());}}
+
+pub fn readiness(st:&Store)->Result<Value>{
+    let configured=crate::credentials::var("OPENROUTER_API_KEY").is_ok();
+    let memory=status(st)?;let reactive=reactive_status(st)?;
+    let memory_enabled=memory["enabled"]==true||memory["hybrid"]==true;
+    let eligible=if reactive["enabled"]==true&&configured{
+        reactive["chat_jids"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|chat|reactive_model(st,chat).ok().flatten().is_some()).count()
+    }else{0};
+    Ok(json!({"credential_configured":configured,"credential_revision":crate::credentials::revision("OPENROUTER_API_KEY"),"dashboard_managed":crate::credentials::dashboard_managed("OPENROUTER_API_KEY"),"candidate_count":benchmark_models_for(st)?.len(),"memory_enabled":memory_enabled,"memory_qualification_current":configured&&memory_enabled&&memory["cost_hold"].is_null()&&extractor_for(st).is_ok(),"reactive_enabled":reactive["enabled"]==true,"eligible_reactive_chats":eligible,"cost_hold":!memory["cost_hold"].is_null(),"secrets_returned":false,"live_history_used":false}))
+}
+#[cfg(test)]mod readiness_tests{use super::*;#[test]fn aggregate_status_never_returns_chat_ids_or_credentials(){let st=Store::open(std::path::Path::new(":memory:")).unwrap();st.dash_save("v18_free_models",&json!({"enabled":false,"hybrid":false,"candidates":[]})).unwrap();st.dash_save("v18_free_reactive",&json!({"enabled":false,"chat_jids":["fixture-private-chat"],"candidate":null})).unwrap();let r=readiness(&st).unwrap();assert_eq!(r["eligible_reactive_chats"],0);assert_eq!(r["candidate_count"],0);assert_eq!(r["secrets_returned"],false);assert!(!r.to_string().contains("fixture-private-chat"));}}

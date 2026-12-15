@@ -101,7 +101,7 @@ pub async fn verify(name:&str,value:&str)->Result<Value>{
  ensure!(response.status().is_success(),"credential verification failed");
  Ok(json!({"verified":true,"inference_performed":false}))
 }
-pub fn save(st:&Store,name:&str,value:Option<&str>,expected:i64)->Result<Value>{
+pub(crate) fn save(st:&Store,name:&str,value:Option<&str>,expected:i64,owner:&crate::dashboard::OwnerSession<'_>)->Result<Value>{
  ensure!(allowed(name)&&value.is_none_or(|v|valid(name,v)),"invalid credential");
  let v=VAULT.get().context("vault unavailable")?;
  let slot=v.active.as_ref().context("vault master key unavailable")?;
@@ -113,6 +113,7 @@ pub fn save(st:&Store,name:&str,value:Option<&str>,expected:i64)->Result<Value>{
  // it. Request lookups never acquire the DB lock.
  let mut c=st.0.lock()?;let mut rows=v.rows.write().map_err(|_|anyhow::anyhow!("vault unavailable"))?;
  c.transaction::<_,anyhow::Error,_>(|c|{
+  owner.require(c)?;
   let old=sql_query("SELECT name,slot,ciphertext,revision,enabled FROM v18_credentials WHERE name=?").bind::<Text,_>(name).load::<Row>(c)?.pop();
   ensure!(old.as_ref().map(|r|r.revision).unwrap_or(0)==expected,"credential revision conflict");
   if apple_pair(name){bind_identity(c,name,value,old.as_ref(),&v.keys)?;}

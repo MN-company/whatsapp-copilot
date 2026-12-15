@@ -178,9 +178,8 @@ impl Store{
         Ok(token)
     }
     fn dashboard_valid(&self,origin:&str,key:&str,token:Option<&str>)->Result<bool>{
-        let Some(token)=token.filter(|s|valid_cookie(s))else{return Ok(false)};
         let mut c=self.read()?;
-        Ok(!sql_query("SELECT digest AS value FROM dashboard_sessions WHERE digest=? AND origin=? AND epoch=? AND expires>?").bind::<Text,_>(digest(token)).bind::<Text,_>(origin).bind::<Text,_>(epoch(key)).bind::<BigInt,_>(now()).load::<TextRow>(&mut *c)?.is_empty())
+        dashboard_valid_in(&mut c,origin,key,token)
     }
     fn dashboard_revoke(&self,origin:&str,token:Option<&str>)->Result<()>{
         if let Some(token)=token{let mut c=self.0.lock().map_err(|_|anyhow::anyhow!("store unavailable"))?;session_table(&mut c)?;sql_query("DELETE FROM dashboard_sessions WHERE digest=? AND origin=?").bind::<Text,_>(digest(token)).bind::<Text,_>(origin).execute(&mut *c)?;}
@@ -682,7 +681,8 @@ async fn endpoint(State(s):State<Arc<App>>,h:HeaderMap,Json(a):Json<Value>)->Res
         };
         if !s.store.dashboard_valid(origin,&k,old).unwrap_or(false){return response(StatusCode::UNAUTHORIZED,json!({"error":"Sessione scaduta"}))}
         let secret=if disable{None}else{encoded.as_deref().or(value)};
-        let saved=if name=="GOOGLE_OAUTH"{crate::calendar::save_google_config(&s,secret,rev).await}else if name=="ICLOUD_CALENDAR"{crate::calendar::save_apple_config(&s,secret,rev).await}else{crate::credentials::save(&s.store,name,secret,rev)};
+        let owner=OwnerSession{origin,key:&k,token:old};
+        let saved=if name=="GOOGLE_OAUTH"{crate::calendar::save_google_config(&s,secret,rev,&owner).await}else if name=="ICLOUD_CALENDAR"{crate::calendar::save_apple_config(&s,secret,rev,&owner).await}else{crate::credentials::save(&s.store,name,secret,rev,&owner)};
         return match saved{
             Ok(mut v)=>{v["verification"]=verification;crate::events::publish("integrations");response(StatusCode::OK,v)},
             Err(_)=>response(StatusCode::CONFLICT,json!({"error":"Salvataggio non riuscito. Ricarica le connessioni e verifica che la cifratura sia disponibile."}))
@@ -691,7 +691,7 @@ async fn endpoint(State(s):State<Arc<App>>,h:HeaderMap,Json(a):Json<Value>)->Res
     // Calendar selection is owner-session only; generic MCP/legacy tokens cannot change it.
     if action=="v18_calendar_selection_list"||action=="v18_calendar_selection_save"{
         if !session||account.is_none(){return response(StatusCode::FORBIDDEN,json!({"error":"Serve una sessione personale autenticata"}))}
-        let result=if action=="v18_calendar_selection_list"{crate::calendar::dashboard_selection_list(&s.calendar).await}else{crate::calendar::dashboard_selection_save(&s.calendar,&a,||s.store.dashboard_valid(origin,&k,old).unwrap_or(false)).await};
+        let result=if action=="v18_calendar_selection_list"{crate::calendar::dashboard_selection_list(&s.calendar).await}else{crate::calendar::dashboard_selection_save(&s.calendar,&a,&OwnerSession{origin,key:&k,token:old}).await};
         return match result{Ok(v)=>{if action=="v18_calendar_selection_save"{crate::events::publish("integrations");}response(StatusCode::OK,v)},Err(_)=>response(StatusCode::CONFLICT,json!({"error":"Selezione non disponibile. Configura iCloud nelle Connessioni, ricarica i calendari e riprova."}))}
     }
     // Managed-key administration is never available to a legacy operator bearer.
@@ -947,5 +947,35 @@ mod exact_memory_review_key_tests{
         assert!(memory_review_key(Some(&json!("bad\nkey"))).is_err());
         assert!(memory_review_key(Some(&json!("a".repeat(513)))).is_err());
         assert_eq!(memory_review_key(None).unwrap(),None);
+    }
+}
+
+fn dashboard_valid_in(c:&mut SqliteConnection,origin:&str,key:&str,token:Option<&str>)->Result<bool>{
+    let Some(token)=token.filter(|s|valid_cookie(s))else{return Ok(false)};
+    Ok(!sql_query("SELECT digest AS value FROM dashboard_sessions WHERE digest=? AND origin=? AND epoch=? AND expires>?").bind::<Text,_>(digest(token)).bind::<Text,_>(origin).bind::<Text,_>(epoch(key)).bind::<BigInt,_>(now()).load::<TextRow>(c)?.is_empty())
+}
+pub(crate) struct OwnerSession<'a>{origin:&'a str,key:&'a str,token:Option<&'a str>}
+impl OwnerSession<'_>{
+    pub(crate) fn require(&self,c:&mut SqliteConnection)->Result<()>{
+        let owner=sql_query("SELECT session_key AS value FROM dashboard_owner WHERE id=1").load::<TextRow>(c)?.pop();
+        ensure!(owner.is_some_and(|r|r.value==self.key)&&dashboard_valid_in(c,self.origin,self.key,self.token)?,"owner session expired");
+        Ok(())
+    }
+}
+#[cfg(test)]
+mod atomic_owner_session_tests{
+    use super::*;
+    #[test]fn transaction_guard_rejects_revoked_or_rotated_sessions(){
+        let st=Store::open(std::path::Path::new(":memory:")).unwrap();
+        let a=make_account("fixture-password").unwrap();assert!(st.save_owner_account(&a,None).unwrap());
+        let token=st.dashboard_issue(ORIGINS[0],&a.session_key,None).unwrap();
+        let guard=OwnerSession{origin:ORIGINS[0],key:&a.session_key,token:Some(&token)};
+        {let mut c=st.0.lock().unwrap();assert!(guard.require(&mut c).is_ok());}
+        st.dashboard_revoke(ORIGINS[0],Some(&token)).unwrap();
+        {let mut c=st.0.lock().unwrap();assert!(guard.require(&mut c).is_err());}
+        let token2=st.dashboard_issue(ORIGINS[0],&a.session_key,None).unwrap();
+        let guard2=OwnerSession{origin:ORIGINS[0],key:&a.session_key,token:Some(&token2)};
+        let b=make_account("fixture-new-password").unwrap();assert!(st.save_owner_account(&b,Some(&a.session_key)).unwrap());
+        {let mut c=st.0.lock().unwrap();assert!(guard2.require(&mut c).is_err());}
     }
 }

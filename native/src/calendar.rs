@@ -100,9 +100,10 @@ fn selection_db_read(c:&mut SqliteConnection)->Result<Option<AppleSelection>>{
 fn selection_read(c:&Calendar)->Result<Option<AppleSelection>>{
     let mut conn=c.store.read()?;selection_db_read(&mut conn)
 }
-fn selection_write(c:&Calendar,s:&AppleSelection,expected:u64)->Result<()>{
+fn selection_write(c:&Calendar,s:&AppleSelection,expected:u64,owner:&crate::dashboard::OwnerSession<'_>)->Result<()>{
     let mut conn=c.store.0.lock()?;
     conn.transaction::<_,anyhow::Error,_>(|conn|{
+        owner.require(conn)?;
         ensure!(selection_db_read(conn)?.map(|s|s.revision).unwrap_or(0)==expected,"calendar selection changed");
         sql_query("INSERT INTO v18_apple_selection(id,body) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body").bind::<Text,_>(serde_json::to_string(s)?).execute(conn)?;
         Ok(())
@@ -139,7 +140,7 @@ pub async fn dashboard_selection_list(c:&Calendar)->Result<Value>{
     let selected=saved.as_ref().map(|s|s.aliases.clone()).unwrap_or_else(||collections(c,&a).unwrap_or_default().into_keys().collect());
     Ok(json!({"calendars":rows.iter().map(|r|json!({"alias":r["alias"],"display_name":r["display_name"]})).collect::<Vec<_>>(),"selected":selected,"revision":saved.as_ref().map(|s|s.revision).unwrap_or(0),"credential_revision":revision,"reconfirmation_required":saved.as_ref().is_some_and(|s|s.credential_revision!=revision),"events_read":false}))
 }
-pub async fn dashboard_selection_save(c:&Calendar,v:&Value,session_valid:impl FnOnce()->bool)->Result<Value>{
+pub async fn dashboard_selection_save(c:&Calendar,v:&Value,owner:&crate::dashboard::OwnerSession<'_>)->Result<Value>{
     ensure!(v["confirmed"]==true,"calendar selection confirmation required");
     let aliases:Vec<String>=serde_json::from_value(v["aliases"].clone())?;validate_aliases(&aliases)?;
     let mut a=c.apple.lock().await;let revision=crate::credentials::revision("ICLOUD_CALENDAR");
@@ -149,9 +150,8 @@ pub async fn dashboard_selection_save(c:&Calendar,v:&Value,session_valid:impl Fn
     let rows=tokio::time::timeout(Duration::from_secs(20),discover(c)).await??;
     let (urls,names)=select_discovered(&rows,&aliases)?;
     ensure!(crate::credentials::revision("ICLOUD_CALENDAR")==revision,"calendar credentials changed");
-    ensure!(session_valid(),"owner session expired");
-    let next=AppleSelection{revision:current.checked_add(1).context("calendar selection revision overflow")?,credential_revision:revision,aliases};
-    selection_write(c,&next,current)?;a.collections=urls;a.names=names;a.last_probe=None;
+     let next=AppleSelection{revision:current.checked_add(1).context("calendar selection revision overflow")?,credential_revision:revision,aliases};
+    selection_write(c,&next,current,owner)?;a.collections=urls;a.names=names;a.last_probe=None;
     Ok(json!({"saved":true,"revision":next.revision,"selected":next.aliases,"events_read":false,"live_verified":false}))
 }
 fn collections(c:&Calendar,a:&Apple)->Result<BTreeMap<String,String>>{
@@ -670,16 +670,16 @@ pub async fn preview_slot(s:&App,v:&Value)->Result<Value>{
 }
 
 pub async fn verify_credentials(c:&Calendar,user:&str,password:&str)->Result<Value>{let rows=tokio::time::timeout(Duration::from_secs(30),discover_with(c,user,password)).await??;ensure!(!rows.is_empty(),"no calendars found");Ok(json!({"verified":true,"calendars_discovered":rows.len(),"external_actions_executed":false,"selection_required":rows.len()>5}))}
-pub async fn save_apple_config(s:&App,value:Option<&str>,rev:i64)->Result<Value>{let mut a=s.calendar.apple.lock().await;let result=crate::credentials::save(&s.store,"ICLOUD_CALENDAR",value,rev)?;*a=Apple::default();Ok(result)}
+pub async fn save_apple_config(s:&App,value:Option<&str>,rev:i64,owner:&crate::dashboard::OwnerSession<'_>)->Result<Value>{let mut a=s.calendar.apple.lock().await;let result=crate::credentials::save(&s.store,"ICLOUD_CALENDAR",value,rev,owner)?;*a=Apple::default();Ok(result)}
 
 pub fn verify_google_config()->Result<Value>{
  let redirect=Url::parse(&std::env::var("V12_GOOGLE_OAUTH_REDIRECT_URI").context("native callback URL must be configured")?)?;
  ensure!(redirect.scheme()=="https"&&redirect.username().is_empty()&&redirect.password().is_none()&&redirect.query().is_none()&&redirect.fragment().is_none()&&redirect.path()=="/oauth/google/callback","invalid native OAuth callback");
  Ok(json!({"verified":false,"format_valid":true,"oauth_consent_required":true,"redirect_uri":redirect.as_str()}))
 }
-pub async fn save_google_config(s:&App,value:Option<&str>,rev:i64)->Result<Value>{
+pub async fn save_google_config(s:&App,value:Option<&str>,rev:i64,owner:&crate::dashboard::OwnerSession<'_>)->Result<Value>{
  let mut o=s.calendar.oauth.lock().await;
- let result=crate::credentials::save(&s.store,"GOOGLE_OAUTH",value,rev)?;
+ let result=crate::credentials::save(&s.store,"GOOGLE_OAUTH",value,rev,owner)?;
  o.generation+=1;o.pending=None;
  // Previously issued tokens are revision-bound and unusable after rotation
  // even if the local encrypted file cannot immediately be removed.
