@@ -121,7 +121,9 @@ async function refreshToday(){
   }finally{todayBusy=false}
 }
 async function openSettingsVoice(tab){if(tab==="calls"){showPage("voice");showVoiceTab("calls");await refreshVoice(true)}else{showPage("settings");await showSettingsArea(tab==="connection"?"links":"voice")}}
-$("nav-settings").onclick=()=>manage($("nav-settings"),async()=>{showPage("settings");});
+$("nav-settings").onclick=()=>manage($("nav-settings"),async()=>{showPage("settings","mode");});
+for(const id of ["nav-connections","home-connections","models-connections","openrouter-connect"])$(id).onclick=()=>manage($(id),async()=>{showPage("settings","links");});
+$("home-models").onclick=()=>manage($("home-models"),async()=>{showPage("settings","ai");});
 $("voice-model-settings").onclick=()=>manage($("voice-model-settings"),async()=>{showPage("settings");await showSettingsArea("ai")});
 $("home-mode").onclick=()=>manage($("home-mode"),async()=>{showPage("settings");await showSettingsArea("mode")});
 $("home-search").onclick=()=>{showPage("search");$("universal-query").focus()};
@@ -195,6 +197,10 @@ let selectedSetting="mode";
 async function showSettingsArea(area){
   const next=SETTING_AREAS.includes(area)?area:selectedSetting;
   selectedSetting=next;
+  $("nav-connections").classList.toggle("active",next==="links");
+  $("nav-connections").setAttribute("aria-pressed",String(next==="links"));
+  $("nav-settings").classList.toggle("active",next!=="links");
+  $("nav-settings").setAttribute("aria-pressed",String(next!=="links"));
   $("settings-menu").hidden=false;
   for(const name of SETTING_AREAS){
     const active=name===next;
@@ -204,7 +210,7 @@ async function showSettingsArea(area){
   }
   if(next!=="links"){clearQr();cancelV18Credential();}
   if(next==="links")await loadV18Connections();
-  if(next==="ai")await loadModelSettings();
+  if(next==="ai"){await loadModelSettings();await loadV18Benchmarks();}else v18BenchmarkStopped=true;
   if(["mode","organizer","links"].includes(next))await refreshToday();
   if(next==="security")await loadAccountSettings();
   if(next==="voice"||next==="links"){await refreshVoice(true);if(next==="links")await refreshPair()}

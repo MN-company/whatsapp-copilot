@@ -28,12 +28,12 @@ function resetVoice(){
   $("chat-workspace").classList.remove("chat-open");showPage("messages");
 }
 const PAGE_NAMES=["today","messages","voice","search","memory","settings"];
-function showPage(name){
+function showPage(name,settingsArea=null){
   const available=PAGE_NAMES.filter(n=>$(n+"-page")&&$("nav-"+n));
   const next=available.includes(name)?name:available.includes("today")?"today":available[0];
   if(!next){notice("Interfaccia non aggiornata. Ricarica la pagina.");return false;}
   for(const n of available){const active=n===next;$(n+"-page").hidden=!active;$("nav-"+n).classList.toggle("active",active);$("nav-"+n).setAttribute("aria-pressed",String(active));}
-  if(next==="messages"&&!selected)$("chat-workspace").classList.remove("chat-open");if(next==="settings")showSettingsArea(null).catch(e=>notice(e.message));else clearQr();window.scrollTo?.(0,0);
+  if(next==="messages"&&!selected)$("chat-workspace").classList.remove("chat-open");if(next==="settings")showSettingsArea(settingsArea).catch(e=>notice(e.message));else{clearQr();cancelV18Credential();$("nav-connections").classList.remove("active");$("nav-connections").setAttribute("aria-pressed","false");}window.scrollTo?.(0,0);
   return next===name;
 }
 // Call history remains a single screen; all configuration is in Settings.

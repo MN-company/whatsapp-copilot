@@ -29,3 +29,5 @@ All gates require evidence tied to the exact release revision. A synthetic test 
 | Distribution | Clean-room install, independent owner credentials, no personal data or production configuration, public license review and exact revision validation. |
 
 No unresolved critical or high severity finding may be silently waived. Any unavoidable residual risk needs explicit documented review and acceptance; zero vulnerability guarantees are not made. See [ransomware recovery](docs/V18-RANSOMWARE-RECOVERY.md) for immutable-copy and offline key requirements.
+
+Managed service credential changes require an authenticated, revocable owner session at the configured HTTPS origin. The explicit save action replaces duplicate password entry; credentials remain write-only, verified, revision-bound, rate-limited and encrypted. A stolen valid owner session can now modify integration credentials without separately knowing the owner password; lock or revoke sessions on untrusted devices. Account recovery and password changes retain their separate authentication requirements.

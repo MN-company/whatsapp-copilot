@@ -19,7 +19,7 @@ const DOMAIN:&[u8]=b"bea-v18-credential-vault-derive-1";
 }
 struct Vault{keys:BTreeMap<String,[u8;32]>,active:Option<String>,rows:RwLock<BTreeMap<String,Row>>}
 static VAULT:OnceLock<Vault>=OnceLock::new();
-fn allowed(name:&str)->bool{NAMES.iter().any(|(n,_)|*n==name)}
+pub(crate) fn allowed(name:&str)->bool{NAMES.iter().any(|(n,_)|*n==name)}
 fn apple_pair(name:&str)->bool{matches!(name,"ICLOUD_CALENDAR"|"ICLOUD_CONTACTS")}
 pub fn paired(name:&str)->bool{apple_pair(name)||name=="GOOGLE_OAUTH"}
 fn legacy_pair(name:&str)->Option<(String,String)>{if name=="GOOGLE_OAUTH"{return Some((std::env::var("GOOGLE_OAUTH_CLIENT_ID").ok()?,std::env::var("GOOGLE_OAUTH_CLIENT_SECRET").ok()?))}Some((std::env::var(format!("{name}_USER")).ok()?,std::env::var(format!("{name}_APP_PASSWORD")).ok()?))}
@@ -79,7 +79,7 @@ pub fn status()->Value{
   let configured=match r{Some(r) if r.enabled==1=>v.and_then(|v|v.keys.get(&r.slot)).is_some_and(|k|open(k,r).is_ok()),Some(_)=>false,None=>source=="server"};
   json!({"name":name,"label":label,"source":source,"configured":configured,"paired":paired(name),"revision":r.map(|r|r.revision).unwrap_or(0)})
  }).collect::<Vec<_>>();
- json!({"vault_ready":v.is_some_and(|v|v.active.is_some()),"services":services,"secrets_returned":false,"requires_owner_password":true})
+ json!({"vault_ready":v.is_some_and(|v|v.active.is_some()),"services":services,"secrets_returned":false,"requires_owner_password":false,"requires_owner_session":true})
 }
 fn valid(name:&str,value:&str)->bool{
  if paired(name){return decode_named(name,value).is_ok()}

@@ -127,6 +127,7 @@ fn key(s:&App)->Result<String>{Ok(s.store.owner_account()?.map(|a|a.session_key)
 // One owner, one global authentication lane: cap expensive hashes and repeated guesses.
 static AUTH_LANE:tokio::sync::Mutex<Vec<std::time::Instant>>=tokio::sync::Mutex::const_new(Vec::new());
 static AUTH_OWNER_LANE:tokio::sync::Mutex<Vec<std::time::Instant>>=tokio::sync::Mutex::const_new(Vec::new());
+static CONNECTION_WRITE_LANE:tokio::sync::Mutex<()>=tokio::sync::Mutex::const_new(());
 static AUTH_PASSKEY_LANE:tokio::sync::Mutex<Vec<std::time::Instant>>=tokio::sync::Mutex::const_new(Vec::new());
 fn authorized(h:&HeaderMap,k:&str)->bool{crate::auth_headers::bearer(h).is_some_and(|v|bool::from(v.as_bytes().ct_eq(k.as_bytes())))}
 #[derive(QueryableByName)]struct TextRow{#[diesel(sql_type=Text)]value:String}
@@ -145,7 +146,7 @@ impl Store{
     // Persist admission before expensive password/WebAuthn operations. A process
     // restart or a cancelled HTTP request cannot reset the attempt budget.
     fn reserve_auth_attempt(&self,lane:&str,at:i64)->Result<bool>{
-        ensure!(matches!(lane,"owner"|"password"|"passkey"),"invalid authentication lane");
+        ensure!(matches!(lane,"owner"|"password"|"passkey"|"connection"),"invalid authentication lane");
         let mut c=self.0.lock()?;
         c.transaction::<bool,anyhow::Error,_>(|c|{
             sql_query("DELETE FROM dashboard_auth_attempts WHERE at_ms<=?").bind::<BigInt,_>(at.saturating_sub(60_000)).execute(c)?;
@@ -157,7 +158,7 @@ impl Store{
         })
     }
     fn clear_auth_attempts(&self,lane:&str)->Result<()>{
-        ensure!(matches!(lane,"owner"|"password"|"passkey"),"invalid authentication lane");
+        ensure!(matches!(lane,"owner"|"password"|"passkey"|"connection"),"invalid authentication lane");
         let mut c=self.0.lock()?;
         sql_query("DELETE FROM dashboard_auth_attempts WHERE lane=?").bind::<Text,_>(lane).execute(&mut *c)?;Ok(())
     }
@@ -659,17 +660,16 @@ async fn endpoint(State(s):State<Arc<App>>,h:HeaderMap,Json(a):Json<Value>)->Res
         if !session||account.is_none(){return response(StatusCode::FORBIDDEN,json!({"error":"Serve una sessione personale autenticata"}))}
         if action=="v18_connections_status"{return response(StatusCode::OK,crate::credentials::status())}
         if action!="v18_connections_save"{return response(StatusCode::BAD_REQUEST,json!({"error":"Operazione non valida"}))}
-        let Some(acc)=account else{unreachable!()};
-        let Some(name)=a["name"].as_str()else{return response(StatusCode::BAD_REQUEST,json!({"error":"Connessione non valida"}))};
-        let Some(rev)=a["expected_revision"].as_i64()else{return response(StatusCode::BAD_REQUEST,json!({"error":"Ricarica la configurazione"}))};
-        let disable=a["disable"]==true;let value=a["credential"].as_str();
-        if a["confirmed"]!=true||(!disable&&value.is_none())||a["password"].as_str().is_none_or(|p|p.len()>256){return response(StatusCode::BAD_REQUEST,json!({"error":"Conferma richiesta"}))}
-        let Ok(mut lane)=AUTH_OWNER_LANE.try_lock()else{return response(StatusCode::TOO_MANY_REQUESTS,json!({"error":"Riprova tra qualche secondo"}))};
-        lane.retain(|t|t.elapsed()<std::time::Duration::from_secs(60));
-        if lane.len()>=6||!s.store.reserve_auth_attempt("owner",chrono::Utc::now().timestamp_millis()).unwrap_or(false){return response(StatusCode::TOO_MANY_REQUESTS,json!({"error":"Troppi tentativi"}))}
-        lane.push(std::time::Instant::now());
-        let password=a["password"].as_str().unwrap_or("").to_owned();
-        if !tokio::task::spawn_blocking(move||verify_password(&acc,&password)).await.unwrap_or(false){return response(StatusCode::UNAUTHORIZED,json!({"error":"Password non valida"}))}
+        let Some(name)=a["name"].as_str().filter(|n|crate::credentials::allowed(n))else{return response(StatusCode::BAD_REQUEST,json!({"error":"Connessione non valida"}))};
+        let Some(rev)=a["expected_revision"].as_i64().filter(|r|*r>=0)else{return response(StatusCode::BAD_REQUEST,json!({"error":"Ricarica la configurazione"}))};
+        let Some(disable)=a["disable"].as_bool()else{return response(StatusCode::BAD_REQUEST,json!({"error":"Operazione non valida"}))};
+        let value=a["credential"].as_str();
+        // The explicit Save button is the authorization, in the established
+        // origin-bound owner session. No second password or checkbox.
+        if a["confirmed"]!=true||(!disable&&value.is_none_or(|v|v.is_empty()||v.len()>4096)){return response(StatusCode::BAD_REQUEST,json!({"error":"Inserisci una credenziale valida"}))}
+        let Ok(_lane)=CONNECTION_WRITE_LANE.try_lock()else{return response(StatusCode::TOO_MANY_REQUESTS,json!({"error":"Una connessione è già in aggiornamento"}))};
+        if crate::credentials::revision(name)!=rev{return response(StatusCode::CONFLICT,json!({"error":"Configurazione cambiata. Ricarica le connessioni."}))}
+        if !s.store.reserve_auth_attempt("connection",chrono::Utc::now().timestamp_millis()).unwrap_or(false){return response(StatusCode::TOO_MANY_REQUESTS,json!({"error":"Troppi aggiornamenti. Riprova tra un minuto."}))}
         let encoded=if !disable&&crate::credentials::paired(name){match crate::credentials::encode_named(name,a["account"].as_str().unwrap_or(""),value.unwrap_or("")){Ok(v)=>Some(v),Err(_)=>return response(StatusCode::BAD_REQUEST,json!({"error":"Account o password specifica non valida"}))}}else{None};
         let verification=if disable{json!({"verified":false,"disabled":true})}else{
             let result=match name{
@@ -684,7 +684,7 @@ async fn endpoint(State(s):State<Arc<App>>,h:HeaderMap,Json(a):Json<Value>)->Res
         let secret=if disable{None}else{encoded.as_deref().or(value)};
         let saved=if name=="GOOGLE_OAUTH"{crate::calendar::save_google_config(&s,secret,rev).await}else if name=="ICLOUD_CALENDAR"{crate::calendar::save_apple_config(&s,secret,rev).await}else{crate::credentials::save(&s.store,name,secret,rev)};
         return match saved{
-            Ok(mut v)=>{let _=s.store.clear_auth_attempts("owner");lane.clear();v["verification"]=verification;crate::events::publish("integrations");response(StatusCode::OK,v)},
+            Ok(mut v)=>{v["verification"]=verification;crate::events::publish("integrations");response(StatusCode::OK,v)},
             Err(_)=>response(StatusCode::CONFLICT,json!({"error":"Salvataggio non riuscito. Ricarica le connessioni e verifica che la cifratura sia disponibile."}))
         }
     }
@@ -856,6 +856,13 @@ pub fn routes(s:Arc<App>)->Router{Router::new().route("/operator",post(endpoint)
         // Initial owner setup authorized by the isolated fixture's bootstrap.
         assert_eq!(f.post(&mut jar,ORIGIN,"account_setup",json!({"password":"1234"}),Some(&f.app.token)).await.0,200);
         assert!(jar.contains_key(DEVICE_COOKIE));
+        // No real provider requests or vault mutations: an intentionally
+        // stale revision proves the authorized request reaches CAS without
+        // a second password, while unrelated origins/tokens are rejected.
+        let change=json!({"name":"OPENROUTER_API_KEY","expected_revision":i64::MAX,"disable":false,"confirmed":true,"credential":"fixture-not-a-real-key"});
+        assert_eq!(f.post(&mut jar,ORIGIN,"v18_connections_save",change.clone(),None).await.0,409);
+        assert_eq!(f.post(&mut jar,"https://wrong.example.test","v18_connections_save",change.clone(),None).await.0,403);
+        assert_eq!(f.post(&mut stranger,ORIGIN,"v18_connections_save",change.clone(),Some(&f.app.mcp_token)).await.0,401);
         assert_eq!(f.post(&mut stranger,ORIGIN,"session_login",json!({"password":"1234"}),None).await.0,403);
         let mut auth=WebauthnAuthenticator::new(SoftPasskey::new(true));
         let url=Url::parse(ORIGIN).unwrap();

@@ -1,6 +1,6 @@
 # V18 candidate — qualification and configuration
 
-Source revision: `0306d8e9ef11cbb60a5f23042cd0e88108741e49`. Follow-up candidate with exact historical memory review keys, independent permission revocation and updated MCP descriptions. Exact isolated qualification succeeded with 409 native Rust tests and zero failures. The fast, native, security and documentation GitHub Actions jobs passed. Native package version 18.0.0-alpha.1. Public SDK package metadata remains alpha.2; no new registry upload is claimed. This candidate is not a stable certification.
+Source revision: `da2999a02ff66e3559c1cf0ece8a5de2cf03afe6`. Follow-up dashboard candidate with direct provider connections, simplified AI controls, and session-authorized credential saves. The preceding revision passed 409 native tests and all public CI jobs; qualification of this revision is pending.
 
 ## Configuration
 
@@ -22,3 +22,5 @@ Invoice reconciliation is optional and is not a release gate. This document cert
 See [Ransomware recovery](V18-RANSOMWARE-RECOVERY.md) and [Security policy](../SECURITY.md) for independent encrypted backups, offline restore and release security gates.
 
 The installer now generates an independent vault key, enables passkeys, disables retired local decision modes and leaves retrospective provider processing disabled by default.
+
+Connect provider credentials from the primary Connections destination. The explicit Save button uses the authenticated owner session; a separate account password and confirmation checkbox are no longer required. Secrets remain write-only and encrypted. Model activation and additional data-processing grants still require explicit authorization.
