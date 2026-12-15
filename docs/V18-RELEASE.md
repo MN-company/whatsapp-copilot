@@ -1,6 +1,6 @@
 # V18 candidate — qualification and configuration
 
-Source revision: `351b736d8317b5c9eb133b201686382823260cf8`. Final stabilization candidate: transactional owner-session checks, redacted OpenRouter readiness and fallback recovery from an unusable newer archive. Qualification pending.
+Source revision: `351b736d8317b5c9eb133b201686382823260cf8`. Final stabilization candidate: transactional owner-session checks, redacted OpenRouter readiness and fallback recovery from an unusable newer archive. Exact isolated Railway qualification passed 413 native Rust tests with zero failures, the cache-specific test, dashboard/SDK checks and configured security gates. The public candidate passed all fast, native, security and documentation CI jobs. This is a qualified code snapshot, not an unconditional stable certification.
 
 ## Configuration
 
@@ -26,3 +26,19 @@ The installer now generates an independent vault key, enables passkeys, disables
 Connect provider credentials from the primary Connections destination. The explicit Save button uses the authenticated owner session; a separate account password and confirmation checkbox are no longer required. Secrets remain write-only and encrypted. Model activation and additional data-processing grants still require explicit authorization.
 
 Recovery now tries the preceding authenticated external archive if the newest fails SQLite/application validation. It does not overwrite existing restore destinations. Mutable off-volume backups are not immutable independent retention.
+
+## Release freeze — acceptance evidence
+
+| Gate | State |
+| --- | --- |
+| Exact source/native build and automated regression | Passed |
+| Public fast/native/security/documentation pipelines | Passed |
+| Owner credential/session and backup recovery regressions | Passed in isolated fixtures |
+| Dashboard source parity and SDK contracts | Passed |
+| Independent decision and memory accuracy on representative reviewed cases | Requires owner/test reviewer evidence |
+| OpenRouter real model/provider qualification | Requires a current synthetic benchmark and explicit scoped approval |
+| Real group dispatch, calls and device notification receipt | Requires consenting real-account/device acceptance |
+| Independent immutable/offline retained copy and measured recovery | Requires independent storage/key custody and isolated restore drill |
+| Security review beyond configured automated gates | Requires independent review and outstanding findings disposition |
+
+No new scope is introduced by this stabilization revision. A passing automated suite does not establish a complete security audit, production readiness, or provider/platform permission to operate. Do not tag stable until the independent acceptance evidence is recorded.

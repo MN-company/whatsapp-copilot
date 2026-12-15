@@ -1,6 +1,6 @@
 # V18.0.0-alpha.1 — development candidate
 
-The public main branch contains the V18 native Rust backend, owner dashboard, installer and SDKs. The matching source revision passed isolated Railway qualification with 409 Rust tests and zero failures. The public code snapshot passed fast, native and security GitHub Actions jobs. These are build and regression results, not full production certification.
+The public main branch contains the V18 native Rust backend, owner dashboard, installer and SDKs. The matching source revision passed isolated Railway qualification with 413 Rust tests and zero failures. The public code snapshot passed fast, native and security GitHub Actions jobs. These are build and regression results, not full production certification.
 
 ## What's included
 
