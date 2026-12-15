@@ -18,4 +18,6 @@ If a build fails, preserve the generated private environment file and volume, th
 
 Pin and review the source revision, rebuild, and verify credentials, database recovery, current permissions and external delivery on a consenting test account. For immutable image installation, the installer requires a digest and matching source revision; no public prebuilt image is currently asserted. A private OCI image must be qualified independently.
 
-Check the [release criteria](https://github.com/MN-company/whatsapp-copilot/blob/main/docs/V17-RELEASE-CLOSURE.md) before relying on automatic operation.
+Check the [release criteria](https://github.com/MN-company/whatsapp-copilot/blob/main/docs/V18-RELEASE.md) before relying on automatic operation.
+
+For disaster recovery, follow the [V18 independent recovery guide](https://github.com/MN-company/whatsapp-copilot/blob/main/docs/V18-RANSOMWARE-RECOVERY.md). A rotating off-volume backup is not an immutable independent copy.

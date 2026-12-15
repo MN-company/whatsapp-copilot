@@ -17,6 +17,6 @@ The endpoint must be enabled and the token must grant the required scope. Errors
 
 ## SDK packages
 
-Python wacopilot-bea-client 0.1.0a2, JavaScript @mnbrain/bea-client 0.1.0-alpha.2 and Rust bea-rest-client 0.1.0-alpha.2 are independent MIT-licensed alpha clients for REST v1. They do not include a hosted backend. Install from the [SDK source](https://github.com/MN-company/whatsapp-copilot/tree/main/sdk) and run the package tests. Registry availability and full live V17 compatibility have not been independently certified.
+Python wacopilot-bea-client 0.1.0a2, JavaScript @mnbrain/bea-client 0.1.0-alpha.2 and Rust bea-rest-client 0.1.0-alpha.2 are independent MIT-licensed alpha clients for REST v1. They do not include a hosted backend. Install from the [SDK source](https://github.com/MN-company/whatsapp-copilot/tree/main/sdk) and run the package tests. Registry availability and full live V18 compatibility have not been independently certified.
 
 The SDK version is independent of the server version. Do not assume the SDK grants permissions that the native service has not authorized.

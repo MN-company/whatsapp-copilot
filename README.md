@@ -1,6 +1,6 @@
 # Bea — WhatsApp Copilot
 
-**V18.0.0-alpha.1 — development candidate.** Native Rust backend, owner dashboard, and self-hosted installation. The existing V17 main branch remains the previous public candidate until coordinated promotion.
+**V18.0.0-alpha.1 — development candidate.** Native Rust backend, owner dashboard, and self-hosted installation. The public main branch contains the qualified V18 candidate.
 
 Bea is a personal WhatsApp assistant with exact-chat delegation, source-backed memory proposals, human takeover, voice and media handling, and calendar availability. This snapshot adds:
 
@@ -16,7 +16,7 @@ Bea is a personal WhatsApp assistant with exact-chat delegation, source-backed m
 Use a dedicated Linux host, Docker Compose v2, Python 3.10+, your own WhatsApp account, and a DNS hostname.
 
 ```sh
-git clone --branch v18/candidate https://github.com/MN-company/whatsapp-copilot.git
+git clone https://github.com/MN-company/whatsapp-copilot.git
 cd whatsapp-copilot
 python3 scripts/setup_v15.py install --domain bea.example.com
 ```
@@ -25,7 +25,7 @@ See [V18 release and setup notes](docs/V18-RELEASE.md). The installer generates 
 
 ## Qualification
 
-The preceding candidate passed the isolated Railway qualification build, including 406 Rust tests, SDK/JavaScript checks and source/dependency scans. Exact qualification of the installer and backup-input follow-up is pending. This is not a certification of live WhatsApp delivery, complete remote history, provider accuracy, device notification receipt, or actual voice calls. No stable release or public image is claimed.
+The matching native revision passed isolated Railway qualification with 407 Rust tests, SDK/JavaScript checks and source/dependency scans. The public candidate passed fast, native and security GitHub Actions jobs before main promotion. This is not a certification of live WhatsApp delivery, complete remote history, provider accuracy, device notification receipt, or actual voice calls. No stable release or public image is claimed.
 
 The REST v1 SDK clients retain their independent public alpha.2 package versions and MIT licenses. The native source is distributed for inspection under the existing source policy, not a new open-source license grant. See [LICENSE](LICENSE). Bea is unofficial and not affiliated with Meta; account and compatibility risks apply. External AI processing needs separate authorization.
 

@@ -12,3 +12,5 @@ assert.ok(m.steps[0].command.includes('scripts/setup_v15.py install --domain'));
 for(const slug of ['memory','autopilot','decisions','guardian','rest-sdk','voice-calendar']){assert.ok(read('docs/'+slug+'/index.html').length>500);assert.ok(read('llms-full.txt').includes(read('docs/'+slug+'.md').trim()));}
 for(const t of c.tools)assert.ok(!/\bV1[1-6]\b/i.test(t.description),t.name);
 console.log('Native catalog equality, release version, agent manifest and expanded guides verified');
+
+assert.equal(m.version,'18.0.0-alpha.1');assert.ok(read('docs/release.md').includes('407'));assert.ok(!/\bV17 is a release candidate\b|\bInstall Bea V17\b|\bInstallare Bea V17\b/.test(read('llms-full.txt')));

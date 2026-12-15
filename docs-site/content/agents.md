@@ -1,6 +1,6 @@
 # AI agent installation contract
 
-Install only the public V17 source on infrastructure authorized by the owner. Ask before provisioning paid infrastructure or sending anything. Keep credentials, pairing codes, session data and backups private.
+Install only the public V18 source on infrastructure authorized by the owner. Ask before provisioning paid infrastructure or sending anything. Keep credentials, pairing codes, session data and backups private.
 
 ## Setup workflow
 
