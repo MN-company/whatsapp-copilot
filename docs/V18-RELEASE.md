@@ -1,6 +1,6 @@
 # V18 candidate — qualification and configuration
 
-Source revision: `35251e35eb0b1458856cd19ff3e1551045e8dc3a`. Exact isolated qualification succeeded with 407 native Rust tests and zero failures, installer and dashboard checks, SDK checks and configured source/dependency gates. The public code snapshot passed all three GitHub Actions jobs before main promotion. Native package version 18.0.0-alpha.1. Public SDK package metadata remains alpha.2; no new registry upload is claimed. This candidate is not a stable certification.
+Source revision: `0306d8e9ef11cbb60a5f23042cd0e88108741e49`. Follow-up candidate with exact historical memory review keys, independent permission revocation and updated MCP descriptions. The preceding revision passed 407 native Rust tests and all three public CI jobs. Qualification of this follow-up is pending. Native package version 18.0.0-alpha.1. Public SDK package metadata remains alpha.2; no new registry upload is claimed. This candidate is not a stable certification.
 
 ## Configuration
 

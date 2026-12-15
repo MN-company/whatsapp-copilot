@@ -289,7 +289,10 @@ impl Store{
             data["shareable"]=json!(permit);
             data["owner_global"]=json!(scope=="global");
             data["allowed_chat_jids"]=if scope=="chat"{json!([chat])}else{json!([])};
-            normalize(c,k,&mut data)?;
+            // Revocation only reduces authority; historical evidence may have
+            // disappeared after sync, retention or migration. Never require
+            // re-validating unavailable sources merely to revoke disclosure.
+            if permit{normalize(c,k,&mut data)?;}
             let payload=data.to_string();let t=now();
             let saved=sql_query("UPDATE records SET payload=?,updated_ms=? WHERE kind=? AND id=? RETURNING kind,id,chat,payload,updated_ms").bind::<Text,_>(&payload).bind::<BigInt,_>(t).bind::<Text,_>(k).bind::<Text,_>(id).get_result::<Record>(c)?;
             sql_query("INSERT INTO record_versions(kind,id,payload,created_ms) VALUES(?,?,?,?)").bind::<Text,_>(k).bind::<Text,_>(id).bind::<Text,_>(&payload).bind::<BigInt,_>(t).execute(c)?;
@@ -477,5 +480,27 @@ pub async fn invoke(s:Arc<App>,n:&str,a:Value)->Result<Value>{
   assert!(st.save_record_checked("memory",Some(id),json!({"confirmed_by_user":true,"shareable":true,"allowed_chat_jids":[chat]}),Some((r["updated_ms"].as_i64().unwrap(),&r["data"]))).is_err());
   let confirmed=st.save_record_checked("memory",Some(id),json!({"confirmed_by_user":true,"shareable":false}),Some((r["updated_ms"].as_i64().unwrap(),&r["data"]))).unwrap();assert_eq!(confirmed["data"]["confirmed_by_user"],true);
   assert!(!owner_global_eligible(&json!({"chat_jid":chat,"subject":"owner","status":"active","text":"fixture"})));
+ }
+}
+
+#[cfg(test)]
+mod v18_revocation_tests{
+ use super::*;
+ #[test]fn revocation_never_depends_on_missing_historical_source(){
+  let st=Store::open(std::path::Path::new(":memory:")).unwrap();
+  let chat="123@g.us";
+  let payload=json!({"chat_jid":chat,"subject":"group","text":"fixture only","status":"active","confirmed_by_user":true,"shareable":true,"owner_global":false,"allowed_chat_jids":[chat],"source_message_id":"missing-fixture-message"});
+  {
+   let mut db=st.0.lock().unwrap();
+   sql_query("INSERT INTO records(kind,id,chat,payload,updated_ms) VALUES('memory','fixture-revoke',?,?,1)")
+    .bind::<Text,_>(chat).bind::<Text,_>(payload.to_string()).execute(&mut *db).unwrap();
+  }
+  assert!(st.memory_scope("memory","fixture-revoke",&json!({}),"private").is_err());
+  let saved=st.memory_scope("memory","fixture-revoke",&payload,"private").unwrap();
+  assert_eq!(saved["data"]["shareable"],false);
+  assert_eq!(saved["data"]["allowed_chat_jids"],json!([]));
+  assert_eq!(saved["data"]["source_message_id"],"missing-fixture-message");
+  assert!(st.memory_scope("memory","fixture-revoke",&saved["data"],"chat").is_err());
+  assert_eq!(st.record("memory","fixture-revoke").unwrap()["data"]["shareable"],false);
  }
 }

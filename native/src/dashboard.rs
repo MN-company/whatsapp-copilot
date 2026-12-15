@@ -350,8 +350,12 @@ async fn dispatch(s:Arc<App>,a:Value)->Result<Value>{
             let q=a["query"].as_str().filter(|v|!v.is_empty()&&v.len()<=160);
             let j=a["jid"].as_str().map(crate::normalize_recipient).transpose().map_err(|_|anyhow::anyhow!("invalid chat"))?;
             let filter=a["filter"].as_str().unwrap_or("all");
-            let group=a["group_key"].as_str().map(|v|if v.is_empty(){Ok(String::new())}else{crate::normalize_recipient(v).map_err(|_|anyhow::anyhow!("invalid chat"))}).transpose()?;
-            let mut out=s.store.memory_review_group_page(q,j.as_deref(),filter,a["page"].as_i64().unwrap_or(0),group.as_deref())?;
+            // The group key comes from the owner's review-card query. It is
+            // an opaque exact database key, not a recipient to canonicalize.
+            // Legacy imported groups can be reviewed privately, never granted
+            // dispatch authority through this filter.
+            let group=memory_review_key(a.get("group_key"))?;
+            let mut out=s.store.memory_review_group_page(q,j.as_deref(),filter,a["page"].as_i64().unwrap_or(0),group)?;
             out["status"]=s.store.memory_status()?;
             out["acquisition"]=crate::memory_backfill::status();
             Ok(out)
@@ -915,4 +919,26 @@ pub fn routes(s:Arc<App>)->Router{Router::new().route("/operator",post(endpoint)
   for bad in ["null","http://owner.example.test","https://owner.example.test/","https://owner.example.test/path","https://name@owner.example.test","https://owner.example.test?x=1","https://owner.example.test#x","https://OWNER.example.test"]{assert!(!canonical_https_origin(bad),"{bad}");}
   assert!(canonical_https_origin("https://owner.example.test"));assert!(canonical_https_origin("https://owner.example.test:8443"));
  }
+}
+
+fn memory_review_key(v:Option<&Value>)->Result<Option<&str>>{
+    match v{
+        None|Some(Value::Null)=>Ok(None),
+        Some(Value::String(key)) if key.len()<=512&&!key.chars().any(|c|c.is_control())=>Ok(Some(key.as_str())),
+        _=>bail!("invalid memory review group key"),
+    }
+}
+#[cfg(test)]
+mod exact_memory_review_key_tests{
+    use super::*;
+    #[test]fn review_keys_are_opaque_and_never_implicitly_unfiltered(){
+        for key in ["","123","123@g.us","legacy-group:fixture"]{
+            let value=json!(key);
+            assert_eq!(memory_review_key(Some(&value)).unwrap(),Some(key));
+        }
+        assert!(memory_review_key(Some(&json!(123))).is_err());
+        assert!(memory_review_key(Some(&json!("bad\nkey"))).is_err());
+        assert!(memory_review_key(Some(&json!("a".repeat(513)))).is_err());
+        assert_eq!(memory_review_key(None).unwrap(),None);
+    }
 }
