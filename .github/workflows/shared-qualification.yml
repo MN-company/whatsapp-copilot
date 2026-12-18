@@ -1,0 +1,36 @@
+name: Shared public component qualification
+on:
+  push:
+    branches: [ci/shared-qualification]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  shared-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify the reviewed public component snapshot
+        run: |
+          test "$(git hash-object 'scripts/benchmark_v17_decisions.py')" = '8ade05fd0e1d449a5f7f60357d850b5140a991b4'
+          test "$(git hash-object 'scripts/manage_integrators.py')" = '7451374d3226d862d65a63a44e72ba4fd91e0fff'
+          test "$(git hash-object 'scripts/setup_v15.py')" = 'f0b34ab26a96eb8d96723deb0a17efe07139e591'
+          test "$(git hash-object 'scripts/v18_backup_pull.py')" = '3dd57f5b61b1393a050a87104fc24da511ce206d'
+          test "$(git hash-object 'sdk/javascript/bea-client.mjs')" = '12fe7ba3a289763e6180c0254d38f1ce9b5e67b9'
+          test "$(git hash-object 'sdk/javascript/test.mjs')" = '7ca9d8fd49146dd41d13fe27082abbcff8e43a73'
+          test "$(git hash-object 'sdk/python/bea_client.py')" = '9f98e384a793b3e5f712af9959152cf4d500bb50'
+          test "$(git hash-object 'sdk/python/test_client.py')" = '71f2c77441df6c876577bacb68aa4042db6084b3'
+          test "$(git hash-object 'tests/test_integrators.py')" = 'd1912c8e4383f28d9db9721a1ba1a93492a139e3'
+          test "$(git hash-object 'tests/test_v15_selfhost.py')" = 'f6168ed14d92ca69392a48d365c02e61ea1ee9e4'
+          test "$(git hash-object 'tests/test_v18_backup_pull.py')" = '84a66393ae6c6b7c6cff8357f2f73581038a5d27'
+      - name: SDK and local synthetic tests (no provider credentials)
+        run: |
+          node --test sdk/javascript/test.mjs
+          (cd sdk/python && python3 -m unittest -v test_client)
+          python3 scripts/benchmark_v17_decisions.py --self-test
+          python3 -m unittest discover -s tests -p test_integrators.py
+          python3 -m unittest discover -s tests -p test_v15_selfhost.py
+          python3 -m unittest discover -s tests -p test_v18_backup_pull.py
