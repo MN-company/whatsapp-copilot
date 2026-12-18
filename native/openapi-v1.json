@@ -1,0 +1,317 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Bea Gateway REST API",
+    "version": "1.0.0-alpha.1",
+    "description": "Opt-in single-owner integration contract. The API is disabled until a separate REST token is configured. Message access requires exact chat grants; outbound sends also require explicit opt-in and existing outbound safety gates. No delivery guarantee or multi-tenant support."
+  },
+  "security": [
+    {
+      "bearerAuth": []
+    }
+  ],
+  "paths": {
+    "/api/v1/status": {
+      "get": {
+        "operationId": "getStatus",
+        "responses": {
+          "200": {
+            "description": "Current connectivity and configured send capability",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing dedicated bearer token"
+          },
+          "404": {
+            "description": "REST API not configured"
+          },
+          "429": {
+            "description": "Concurrent request capacity exhausted"
+          }
+        }
+      }
+    },
+    "/api/v1/messages": {
+      "get": {
+        "operationId": "listRecentMessages",
+        "parameters": [
+          {
+            "name": "chat",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            },
+            "description": "Exact authorized canonical JID, or its normalized phone number form."
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 30
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Recent messages; not a complete history",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Messages"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid limit or query"
+          },
+          "401": {
+            "description": "Invalid or missing dedicated bearer token"
+          },
+          "403": {
+            "description": "Chat not authorized"
+          },
+          "404": {
+            "description": "REST API not configured"
+          },
+          "429": {
+            "description": "Concurrent request capacity exhausted"
+          },
+          "500": {
+            "description": "Storage unavailable"
+          }
+        }
+      },
+      "post": {
+        "operationId": "sendTextMessage",
+        "description": "Send one text message. Use a unique request_id; never automatically retry an ambiguous delivery. Reusing an ID with different content conflicts. The backend preserves its normal pause and write gates.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SendText"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Dispatch result, not a confirmed delivery",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Dispatch"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid message or identifier"
+          },
+          "401": {
+            "description": "Invalid or missing dedicated bearer token"
+          },
+          "403": {
+            "description": "Chat not authorized or sending blocked"
+          },
+          "404": {
+            "description": "REST API not configured"
+          },
+          "409": {
+            "description": "Request ID conflict"
+          },
+          "413": {
+            "description": "Body too large"
+          },
+          "415": {
+            "description": "Unsupported content type"
+          },
+          "422": {
+            "description": "Invalid JSON fields"
+          },
+          "429": {
+            "description": "Concurrent request capacity exhausted"
+          },
+          "500": {
+            "description": "Internal error; dispatch may be uncertain"
+          },
+          "503": {
+            "description": "WhatsApp disconnected"
+          }
+        }
+      }
+    },
+    "/api/v1/openapi.json": {
+      "get": {
+        "operationId": "getOpenApi",
+        "responses": {
+          "200": {
+            "description": "OpenAPI 3.1 contract",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing dedicated bearer token"
+          },
+          "404": {
+            "description": "REST API not configured"
+          },
+          "429": {
+            "description": "Concurrent request capacity exhausted"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer"
+      }
+    },
+    "schemas": {
+      "Status": {
+        "type": "object",
+        "required": [
+          "api_version",
+          "connected",
+          "client_running",
+          "send_configured",
+          "session_count"
+        ],
+        "properties": {
+          "api_version": {
+            "const": "1"
+          },
+          "connected": {
+            "type": "boolean"
+          },
+          "client_running": {
+            "type": "boolean"
+          },
+          "send_configured": {
+            "type": "boolean",
+            "description": "Configuration only; does not override pause or connectivity checks."
+          },
+          "session_count": {
+            "const": 1
+          }
+        }
+      },
+      "Message": {
+        "type": "object",
+        "required": [
+          "chat",
+          "id",
+          "sender",
+          "timestamp",
+          "own",
+          "text"
+        ],
+        "properties": {
+          "chat": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "sender": {
+            "type": "string"
+          },
+          "timestamp": {
+            "type": "string",
+            "description": "Stored timestamp string; current ingestion uses Unix milliseconds."
+          },
+          "own": {
+            "type": "integer"
+          },
+          "text": {
+            "type": "string"
+          }
+        }
+      },
+      "Messages": {
+        "type": "object",
+        "required": [
+          "messages",
+          "history_complete"
+        ],
+        "properties": {
+          "messages": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Message"
+            }
+          },
+          "history_complete": {
+            "const": false
+          }
+        }
+      },
+      "SendText": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "recipient",
+          "text",
+          "request_id"
+        ],
+        "properties": {
+          "recipient": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 5000,
+            "description": "Maximum 5000 UTF-8 bytes enforced by backend."
+          },
+          "request_id": {
+            "type": "string",
+            "minLength": 16,
+            "maxLength": 100,
+            "pattern": "^[A-Za-z0-9_-]+$"
+          }
+        }
+      },
+      "Dispatch": {
+        "type": "object",
+        "description": "Existing dispatch journal response. Accepted does not prove delivery. Replay may return additional state fields.",
+        "properties": {
+          "state": {
+            "type": "string"
+          },
+          "message_id": {
+            "type": "string"
+          },
+          "delivery_verified": {
+            "type": "boolean"
+          },
+          "retry_unknown": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": true
+      }
+    }
+  }
+}

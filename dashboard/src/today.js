@@ -97,6 +97,7 @@ async function refreshToday(){
     const outcome=health?(" · Ultime 24 h: "+health.accepted+" invii accettati, "+health.delivery_evidence+" con prova di consegna, "+health.technical_failures+" errori tecnici, "+health.needs_review+" da valutare"+(health.state==="awaiting_evidence"?" · nessun esito positivo ancora verificato":"")):" · esiti automazione non disponibili";
     $("today-health").textContent=(d.connected?"WhatsApp connesso":"WhatsApp offline")+(d.paused?" · automazione in pausa":"");$("home-summary-title").textContent=d.paused?"Bea è in pausa":d.connected?"Bea è connessa":"WhatsApp non connesso";$("home-summary-detail").textContent=health?`${health.accepted} invii accettati · ${health.delivery_evidence} consegnati · ${health.technical_failures} errori nelle ultime 24 ore`:"Stato delle attività non disponibile";
     await Promise.allSettled([loadFavorites(),call("global_mode").then(renderMode)]);
+    void loadV20Goals({background:true});
     const pendingActions=d.pending?.actions||[],invitations=pendingActions.filter(isPendingInvitation),others=pendingActions.filter(p=>!isPendingInvitation(p));
     $("home-pending-count").textContent=String(invitations.length);
     $("invitation-panel").hidden=!invitations.length;
@@ -279,3 +280,253 @@ async function loadV18Extensions(){
 $("v18-extensions-refresh").onclick=()=>manage($("v18-extensions-refresh"),loadV18Extensions);
 $("v18-extensions-panel").addEventListener("toggle",()=>{if(authenticated&&$("v18-extensions-panel").open)loadV18Extensions().catch(e=>notice(e.message));});
 submit("v18-extension-form",async()=>{const v=v18Extensions;if(!v||!$("v18-extension-confirm").checked)throw Error("Conferma il comando.");const name=$("v18-extension-name").value.trim();const extension={name,description:$("v18-extension-description").value.trim(),operation:$("v18-extension-op").value,fixed_argument:$("v18-extension-arg").value.trim()};await call("v18_extensions_save",{confirmed:true,expected_revision:v.revision,extensions:[...v.extensions,extension]});$("v18-extension-form").reset();await loadV18Extensions();notice("Comando locale registrato.");});
+
+let v20GoalEpoch=0,v20GoalRequest=null,v20GoalOffset=0,v20GoalNext=null;
+function resetV20Goals(){v20GoalDraftDirty=false;v20GoalEpoch++;v20GoalRequest=null;v20GoalOffset=0;v20GoalNext=null;$("v20-goals-prev").disabled=$("v20-goals-next").disabled=true;$("v20-goal-form").reset();$("v20-goal-project").replaceChildren(benchmarkOption("","Nessun progetto"));$("v20-goal-list").replaceChildren();$("v20-goal-status").textContent="";}
+// Preserve in-progress input and read-only scenario results during polling.
+// Explicit user actions still reload the authoritative revision after a write.
+let v20GoalDraftDirty=false;
+$("v20-goal-list").addEventListener("input",()=>{v20GoalDraftDirty=true;});
+$("v20-goal-list").addEventListener("change",()=>{v20GoalDraftDirty=true;});
+function goalWorkspaceEditing(){
+ const root=$("v20-goal-list");
+ return v20GoalDraftDirty||root.contains(document.activeElement)||!!root.querySelector("details[open],button:disabled,.goal-result:not(:empty)");
+}
+function goalCard(g){
+ const el=node("article",null,"goal-card");
+ const state={active:"Attivo",paused:"In pausa",completed:"Completato",cancelled:"Annullato"}[g.state]||g.state;
+ const steps=g.steps||[],done=steps.filter(s=>s.reviewed).length,terminal=g.state==="completed"||g.state==="cancelled";
+ el.append(node("h3",g.objective),node("p",state+" · "+done+"/"+steps.length+" passi verificati"+(!g.source_current?" · Piano da aggiornare":""),"muted"));
+ const advice=g.next_action;
+ if(advice&&advice.kind!=="none"){
+  const labels={refresh_plan:"Aggiorna il piano: le fonti sono cambiate.",resume:"Riprendi l’obiettivo quando sei pronto.",complete:"Tutti i passi sono verificati: puoi completare l’obiettivo."};
+  const urgency={overdue:"Scadenza superata",due_within_24h:"Scadenza entro 24 ore",effort_at_risk:"Tempo stimato insufficiente",waiting_review:"Impegno in attesa da verificare",scheduled:"Passo programmato",no_deadline:"Passo senza scadenza"};
+  const step=steps.find(s=>s.id===advice.step_id);
+  const message=advice.kind==="travel_review"?"Controlla la partenza: entro "+new Date(advice.latest_departure_ms).toLocaleString("it-IT")+" secondo la stima salvata.":advice.kind==="review_step"&&step?(urgency[advice.urgency]||"Prossimo passo")+": "+step.title:labels[advice.kind];
+  if(message)el.append(node("p",message,"goal-next-action"));
+  if(advice.deadline_inherited===true){
+   const target=steps.find(s=>s.id===advice.deadline_step_id);
+   if(target)el.append(node("p","Sblocca: "+target.title+(advice.effective_due_at?" · entro "+new Date(advice.effective_due_at).toLocaleString("it-IT"):""),"muted"));
+  }
+ }
+ const controls=node("div",null,"actions");
+ const change=async(operation,step_id,extra={})=>{await call("v20_goal_update",{goal_id:g.id,expected_revision:g.revision,operation,step_id,...extra,confirmed:true});await loadV20Goals()};
+ if(!terminal&&g.notice&&g.notice.acknowledged_ms==null&&g.notice.key){
+  el.append(row("Attenzione richiesta","Avviso locale di Bea",action("Letto",async()=>{
+   await call("v20_goal_notice_ack",{goal_id:g.id,expected_revision:g.revision,notice_key:g.notice.key,confirmed:true});await loadV20Goals();
+  })));
+ }
+ if(!terminal){
+  const travel=node("details"),summary=node("summary","Spostamento e orario di arrivo");
+  const input=(caption,type,value)=>{const label=node("label",caption),field=node("input");field.type=type;field.value=value??"";label.append(field);travel.append(label);return field;};
+  travel.append(summary,node("p","Stima manuale, senza GPS o traffico in tempo reale.","muted"));
+  const t=g.travel||{};
+  const origin=input("Partenza","text",t.origin),destination=input("Destinazione","text",t.destination);
+  origin.maxLength=destination.maxLength=160;
+  const min=input("Durata minima (minuti)","number",t.min_minutes),max=input("Durata massima (minuti)","number",t.max_minutes);
+  for(const field of [min,max]){field.min="1";field.max="1440";field.step="1";}
+  const arrival=input("Arrivo entro","datetime-local",t.arrive_by?workLocal(t.arrive_by):"");
+  travel.append(action("Salva spostamento",async()=>{
+   const low=Number(min.value),high=Number(max.value);
+   if(!origin.value.trim()||!destination.value.trim()||!arrival.value||!Number.isInteger(low)||!Number.isInteger(high)||low<1||high>1440||high<low)throw Error("Controlla luoghi, durata e orario di arrivo.");
+   await change("set_travel",undefined,{travel:{origin:origin.value.trim(),destination:destination.value.trim(),min_minutes:low,max_minutes:high,arrive_by:new Date(arrival.value).toISOString()}});
+  }));
+  const library=node("div");
+  travel.append(action("Carica stime precedenti",async()=>{
+   const v=await call("v20_goal_travel_library",{});library.replaceChildren();
+   for(const t of (v.estimates||[]).filter(x=>x.goal_id!==g.id)){
+    library.append(row(t.origin+" → "+t.destination,t.min_minutes+"–"+t.max_minutes+" min",action("Usa stima",async()=>{
+     if(!arrival.value)throw Error("Indica il nuovo orario di arrivo.");
+     await change("copy_travel",undefined,{source_goal_id:t.goal_id,source_revision:t.revision,arrive_by:new Date(arrival.value).toISOString()});
+    })));
+   }
+  }),library);
+  if(g.travel){
+   const evidence=g.travel_evidence||{};travel.append(node("p",evidence.samples>=3?"Durata osservata: mediana "+evidence.median_minutes+" min, massimo recente "+evidence.conservative_minutes+" min ("+evidence.samples+" viaggi confermati).":"Tempi osservati insufficienti ("+(evidence.samples||0)+"/3).","muted"));
+   const actual=input("Durata effettiva del viaggio (minuti)","number","");actual.min="1";actual.max="1440";
+   travel.append(action("Registra viaggio effettuato",async()=>{const minutes=Number(actual.value);if(!Number.isInteger(minutes)||minutes<1||minutes>1440)throw Error("Indica la durata effettiva.");await call("v20_goal_travel_observe",{goal_id:g.id,expected_revision:g.revision,minutes,confirmed:true});await loadV20Goals()}),action("Rimuovi spostamento",()=>change("clear_travel")));
+  }
+  el.append(travel);
+ }else if(g.travel){
+  el.append(row("Dati dello spostamento conservati","Puoi rimuoverli anche dopo la chiusura",action("Rimuovi spostamento",()=>change("clear_travel"))));
+ }
+ const dependencies=g.dependencies||[],batchEditors=[];
+ const receiptLabel=r=>r.delivery_verified?"Consegna verificata":r.group_member_delivery_observed?"Ricevuta da almeno un membro del gruppo":r.provider_accepted?"Accettata da WhatsApp · consegna non verificata":r.owner_reviewed?"Esito incerto preso in visione · non ripetere":"Esito non confermato · non ripetere";
+ const reviewReceipt=r=>!r.provider_accepted&&!r.owner_reviewed&&r.request_id&&r.state==="unknown_no_retry"?action("Presa visione",async()=>{await call("v20_goal_dispatch_ack",{goal_id:g.id,expected_revision:g.revision,request_id:r.request_id,confirmed:true});await loadV20Goals()}):undefined;
+ for(const receipt of g.share_receipts||[])el.append(row("Condivisione registrata",receiptLabel(receipt),reviewReceipt(receipt)));
+ if(!terminal&&g.source_current&&g.state==="active"&&(g.project_chats||[]).length>0){
+  const details=node("details"),out=node("div");details.append(node("summary","Condivisione fra chat"),node("p","Autorizza soltanto titolo e scadenza di un passo per una chat esatta del progetto. Anteprima privata, nessun invio.","muted"));
+  const source=node("select"),target=node("select");
+  for(const s of steps.filter(s=>s.source_id)){const opt=node("option",s.title);opt.value=s.id;source.append(opt);}
+  for(const chat of g.project_chats){const opt=node("option",chat);opt.value=chat;target.append(opt);}
+  details.append(source,target,action("Autorizza anteprima per 24 ore",async()=>{
+   if(!source.value||!target.value)throw Error("Seleziona passo e chat.");
+   if(!window.confirm("Autorizzare questa proiezione per la chat selezionata? Nessun messaggio sarà inviato."))return;
+   const v=await call("v20_goal_disclosure_grant",{goal_id:g.id,expected_revision:g.revision,step_id:source.value,recipient:target.value,expires_ms:Date.now()+86_390_000,confirmed:true});
+   out.replaceChildren(row(v.projection.title,v.projection.due_at||"Senza scadenza"));await loadV20Goals();
+  }),out);
+  for(const grant of g.disclosure_grants||[]){
+   details.append(row((steps.find(s=>s.id===grant.step_id)?.title||"Passo")+" → "+grant.recipient,grant.active?"Anteprima autorizzata":"Autorizzazione non attiva",action("Revoca",async()=>{await call("v20_goal_disclosure_revoke",{goal_id:g.id,expected_revision:g.revision,step_id:grant.step_id,recipient:grant.recipient,confirmed:true});await loadV20Goals()})));
+   if(grant.active)details.append(action("Verifica testo e invia",async()=>{const args={goal_id:g.id,expected_revision:g.revision,step_id:grant.step_id,recipient:grant.recipient};const v=await call("v20_goal_disclosure_preview",args);if(!window.confirm("Inviare a "+grant.recipient+" questo testo esatto?\n"+v.message))return;try{const r=await call("v20_goal_disclosure_send",{...args,message:v.message,confirmed:true},45000);notice(r.outcome?.state==="accepted"?"Condivisione accettata da WhatsApp.":"Esito non confermato: non ripetere.");}finally{await loadV20Goals()}}));
+  }
+  el.append(details);
+ }
+ const blocked=s=>dependencies.some(d=>d.step_id===s.id&&!steps.some(p=>p.id===d.requires&&p.reviewed));
+ for(const s of steps){
+  const label={clarify:"Definizione",review_work:"Impegno",follow_up_review:"Sollecito da valutare",deadline_review:"Scadenza"}[s.kind]||"Verifica";
+  const waiting=blocked(s);
+  const review=!s.reviewed&&!waiting&&g.source_current&&g.state==="active"?action("Verificato",()=>change("review_step",s.id)):undefined;
+  el.append(row(s.title,label+(s.due_at?" · "+new Date(s.due_at).toLocaleString("it-IT"):"")+(s.reviewed?" · Verificato":waiting?" · In attesa dei prerequisiti":""),review));
+  const receipt=(g.dispatch_receipts||[]).find(r=>r.step_id===s.id);
+  const job=(g.follow_up_jobs||[]).find(j=>j.step_id===s.id);
+  if(job?.state==="queued"&&!receipt){
+   el.append(row("Sollecito programmato",new Date(job.not_before_ms).toLocaleString("it-IT")+" · valido fino alle "+new Date(job.expires_ms).toLocaleString("it-IT"),action("Annulla invio",async()=>{
+    await call("v20_goal_follow_up_cancel",{goal_id:g.id,expected_revision:g.revision,step_id:s.id,confirmed:true});await loadV20Goals();
+   })));
+  }else if(receipt){
+   el.append(row("Sollecito registrato",receiptLabel(receipt),reviewReceipt(receipt)));
+  }else if(!terminal&&!waiting&&!s.reviewed&&g.source_current&&g.state==="active"&&g.follow_up_targets?.[s.id]){
+   const recipient=g.follow_up_targets[s.id],editor=node("details"),message=node("textarea");
+   message.maxLength=5000;message.placeholder="Scrivi il testo da inviare";
+   editor.append(node("summary","Invia sollecito"),node("p","Destinatario esatto: "+recipient+" · richiesta delega attiva.","muted"),message,action("Conferma e invia",async()=>{
+    const text=message.value.trim();if(!text)throw Error("Inserisci il testo.");
+    if(!window.confirm("Inviare questo sollecito al destinatario indicato?"))return;
+    try{const r=await call("v20_goal_follow_up_send",{goal_id:g.id,expected_revision:g.revision,step_id:s.id,recipient,message:text,confirmed:true},45000);notice(r.outcome?.state==="accepted"?"Sollecito accettato da WhatsApp.":"Esito non confermato. Non riprovare automaticamente.");}
+    finally{await loadV20Goals()}
+   }));
+   if(g.scheduled_follow_up_enabled){
+    const scheduleLabel=node("label","Programma invio"),schedule=node("input");schedule.type="datetime-local";scheduleLabel.append(schedule);
+    batchEditors.push({step_id:s.id,recipient,message,schedule});
+    editor.append(scheduleLabel,action("Programma",async()=>{
+     const text=message.value.trim(),at=new Date(schedule.value).getTime(),now=Date.now();
+     if(!text||!Number.isFinite(at)||at<now+60_000||at>now+7*86_400_000)throw Error("Inserisci testo e orario tra un minuto e sette giorni.");
+     if(!window.confirm("Autorizzare l’invio di questo testo all’orario indicato?"))return;
+     await call("v20_goal_follow_up_schedule",{goal_id:g.id,expected_revision:g.revision,step_id:s.id,recipient,message:text,not_before_ms:at,expires_ms:at+3_600_000,confirmed:true});await loadV20Goals();
+    }));
+   }
+   if(job&&["cancelled","expired","blocked"].includes(job.state))editor.append(node("p",({cancelled:"Programmazione annullata",expired:"Programmazione scaduta",blocked:"Programmazione bloccata dai controlli"})[job.state],"muted"));
+   el.append(editor);
+  }
+ }
+ if(!terminal&&g.source_current&&g.state==="active"&&steps.filter(s=>!s.reviewed&&!blocked(s)).length>1){
+  const review=node("details"),choices=[];review.append(node("summary","Verifica più passi"));
+  for(const s of steps.filter(s=>!s.reviewed&&!blocked(s))){const label=node("label",s.title),box=node("input");box.type="checkbox";label.append(box);review.append(label);choices.push({id:s.id,box});}
+  review.append(action("Conferma passi selezionati",async()=>{const ids=choices.filter(x=>x.box.checked).map(x=>x.id);if(!ids.length||ids.length>16)throw Error("Seleziona da 1 a 16 passi.");if(window.confirm("Confermi la verifica dei passi selezionati? Nessun invio esterno."))await change("review_batch",undefined,{step_ids:ids});}));el.append(review);
+ }
+ if(!terminal&&g.source_current&&g.state==="active"&&(g.executable_work||[]).length){
+  const panel=node("details"),choices=[];panel.append(node("summary","Completa impegni nel progetto"),node("p","Aggiorna realmente gli impegni di tua responsabilità. Nessun messaggio esterno.","muted"));
+  for(const s of steps.filter(s=>g.executable_work.includes(s.id))){const label=node("label",s.title),box=node("input");box.type="checkbox";label.append(box);panel.append(label);choices.push({id:s.id,box});}
+  panel.append(action("Completa selezionati",async()=>{const ids=choices.filter(x=>x.box.checked).map(x=>x.id);if(!ids.length||ids.length>16)throw Error("Seleziona da 1 a 16 impegni.");if(window.confirm("Contrassegnare come conclusi gli impegni selezionati nel progetto?"))await change("execute_work_batch",undefined,{step_ids:ids});}));el.append(panel);
+ }
+ if(batchEditors.length>1)el.append(action("Programma insieme i solleciti compilati",async()=>{
+  const now=Date.now(),actions=batchEditors.filter(e=>e.message.value?.trim()||e.schedule.value).map(e=>{
+   const message=e.message.value.trim(),at=new Date(e.schedule.value).getTime();if(!message||!Number.isFinite(at)||at<now+60_000||at>now+7*86_400_000)throw Error("Completa testo e orario di ciascun sollecito.");
+   return {step_id:e.step_id,recipient:e.recipient,message,not_before_ms:at,expires_ms:at+3600000};
+  });
+  if(actions.length<2||actions.length>8)throw Error("Compila da 2 a 8 solleciti indipendenti.");
+  if(!window.confirm("Programmare tutti i "+actions.length+" solleciti?"))return;
+  await call("v20_goal_follow_up_batch",{goal_id:g.id,expected_revision:g.revision,actions,confirmed:true});await loadV20Goals();
+ }));
+ if(!terminal&&g.source_current&&steps.length>1){
+  const details=node("details"),summary=node("summary","Dipendenze tra passi");
+  details.append(summary,node("p","Indica quale passo deve essere verificato prima di un altro.","muted"));
+  for(const d of dependencies){
+   const dependent=steps.find(s=>s.id===d.step_id),required=steps.find(s=>s.id===d.requires);
+   details.append(row(dependent?.title||"Passo", "Prima: "+(required?.title||"Prerequisito"),action("Rimuovi",()=>change("set_dependencies",undefined,{dependencies:dependencies.filter(e=>e.step_id!==d.step_id||e.requires!==d.requires)}))));
+  }
+  const pick=caption=>{const label=node("label",caption),select=node("select");for(const s of steps){const opt=node("option",s.title);opt.value=s.id;select.append(opt)}label.append(select);details.append(label);return select;};
+  const dependent=pick("Passo da sbloccare"),required=pick("Prerequisito");dependent.value=steps[0].id;required.value=steps[1].id;
+  details.append(action("Aggiungi dipendenza",async()=>{
+   if(!dependent.value||!required.value||dependent.value===required.value||dependencies.some(d=>d.step_id===dependent.value&&d.requires===required.value))throw Error("Scegli due passi distinti e una dipendenza nuova.");
+   await change("set_dependencies",undefined,{dependencies:[...dependencies,{step_id:dependent.value,requires:required.value}]});
+  }));el.append(details);
+ }
+ if(!terminal){
+  controls.append(action("Aggiorna piano",()=>change("refresh_plan")),action(g.state==="active"?"Pausa":"Riprendi",()=>change(g.state==="active"?"pause":"resume")));
+  if(g.source_current&&g.state==="active"&&done===steps.length)controls.append(action("Completa",()=>change("complete")));
+  controls.append(action("Annulla",async()=>{if(window.confirm("Annullare questo obiettivo locale?"))await change("cancel")}));
+ }
+ el.append(controls);
+ if(!terminal&&g.source_current){
+  const scenario=node("div",null,"goal-scenario"),label=node("label","Se ritardo di"),hours=node("input"),output=node("div",null,"goal-result");
+  hours.type="number";hours.min="0";hours.max="168";hours.step="1";hours.value="24";label.append(hours,node("span"," ore"));
+  const run=action("Simula",async()=>{
+   const delay=Number(hours.value);if(!Number.isInteger(delay)||delay<0||delay>168)throw Error("Indica da 0 a 168 ore.");
+   const epoch=generation,local=v20GoalEpoch;
+   const x=await call("v20_goal_inspect",{goal_id:g.id,expected_revision:g.revision,delay_hours:delay});
+   if(!authenticated||epoch!==generation||local!==v20GoalEpoch)return;
+   const s=x.scenario;output.replaceChildren(node("p",s.overdue_now+" già scaduti · "+s.newly_overdue+" ulteriori scadenze senza progressi · "+s.without_deadline+" senza data","muted"));
+   for(const a of x.activity||[]){
+    const section=node("div",null,"goal-project-activity");
+    section.append(row(a.kind==="group"?"Gruppo del progetto":"Chat del progetto",a.observed_messages+" messaggi osservati · "+a.observed_other_senders+" mittenti esterni"+(a.sample_truncated?" · campione limitato":"")));
+    const bins=a.activity_by_rolling_day||[];
+    if(a.median_observed_turn_gap_ms!=null)section.append(node("p","Intervallo mediano osservato tra turni: "+Math.round(a.median_observed_turn_gap_ms/60000)+" min · non attribuisce risposte a persone.","muted"));
+    if(bins.length) section.append(node("p","Ultimi 7 giorni (dal più recente): "+bins.map(d=>d.incoming+d.owner).join(" · ")+" messaggi nel campione","muted"));
+    for(const step of a.linked_project_steps||[])section.append(row(step.title,step.reviewed?"Impegno verificato":"Impegno collegato al progetto"));
+    if(a.kind==="group"&&a.chat_jid){const groupResult=node("div");section.append(action("Verifica gruppo",async()=>{const v=await call("v20_goal_group_snapshot",{goal_id:g.id,expected_revision:g.revision,group_jid:a.chat_jid});if(!authenticated||epoch!==generation||local!==v20GoalEpoch)return;groupResult.replaceChildren(node("p",v.verified?v.subject+" · "+v.members+" membri · "+v.admins+" amministratori":"Gruppo non verificabile","muted"))}),groupResult);}
+    output.append(section);
+   }
+   for(const link of x.cross_chat_handoffs||[])output.append(row("Passaggio tra conversazioni",(steps.find(t=>t.id===link.prerequisite)?.title||"Prerequisito")+" → "+(steps.find(t=>t.id===link.dependent)?.title||"Passo")+" · "+(link.blocked?"In attesa":"Disponibile")));
+   for(const option of s.alternative_schedules||[])output.append(row(option.strategy==="deadline_first"?"Prima le scadenze":"Prima i passi brevi",option.steps.length+" pianificabili · "+option.unscheduled+" senza stima o bloccati · "+option.missed_deadlines+" scadenze mancate"));
+   for(const option of s.comparisons||[])output.append(row(option.delay_hours===0?"Ora":"Fra "+option.delay_hours+" ore",option.overdue_steps+" passi scaduti · "+option.ready_steps_with_due_or_inherited_deadline+" prerequisiti o passi urgenti"));
+   if(s.blocked_by_dependencies>0)output.append(node("p",s.blocked_by_dependencies+" passi in attesa di prerequisiti","muted"));
+   for(const step of s.impacted_steps||[])output.append(row(step.title,"Scadenza nello scenario"));
+   if(s.travel){
+    const t=s.travel,risk={within_estimate:"Arrivo compatibile con la stima",uncertain:"Arrivo incerto",late_even_best_case:"Ritardo anche nella stima minima"}[t.risk];
+    output.append(row(risk||"Stima di viaggio",new Date(t.earliest_arrival_ms).toLocaleString("it-IT")+" – "+new Date(t.latest_arrival_ms).toLocaleString("it-IT")+" · stima manuale"));
+   }
+  });scenario.append(label,run,output);el.append(scenario);
+  if(g.state==="active"){
+   const effort=node("details"),summary=node("summary","Stime di lavoro e rischio scadenze");effort.append(summary);
+   const forecast=g.effort_forecast||{};effort.append(node("p",forecast.critical_path_minutes==null?"Stime incomplete: durata non determinabile.":"Percorso critico minimo: "+forecast.critical_path_minutes+" min (attività indipendenti in parallelo).","muted"));
+   for(const risk of forecast.deadline_risks||[]){if(risk.risk==="late_even_best_case")effort.append(row((g.steps||[]).find(x=>x.id===risk.step_id)?.title||"Passo","Ritardo anche nel caso ideale"));}
+   for(const step of (g.steps||[]).filter(x=>!x.reviewed)){
+    const input=node("input");input.type="number";input.min="5";input.max="10080";input.value=String(g.effort_minutes?.[step.id]??"");
+    const label=node("label",step.title+" · minuti");label.append(input);
+    effort.append(label,action("Salva stima",async()=>{const v=input.value===""?null:Number(input.value);if(v!==null&&(!Number.isInteger(v)||v<5||v>10080))throw Error("Indica da 5 a 10080 minuti.");await change("set_effort",step.id,{minutes:v})}));
+   }
+   el.append(effort);
+   const cal=node("div",null,"goal-calendar-plan"),minutes=node("input"),days=node("input"),result=node("div",null,"goal-result");minutes.type=days.type="number";minutes.min="15";minutes.max="480";minutes.value="60";days.min="1";days.max="7";days.value="3";
+   const durationLabel=node("label","Durata (minuti)"),horizonLabel=node("label","Orizzonte (giorni)");durationLabel.append(minutes);horizonLabel.append(days);
+   const provider=node("select"),providerLabel=node("label","Calendari");for(const [id,title] of [["icloud","iCloud"],["google","Google"],["both","iCloud e Google"]]){const opt=node("option",title);opt.value=id;provider.append(opt)}provider.value="icloud";providerLabel.append(provider);
+   cal.append(durationLabel,horizonLabel,providerLabel,action("Cerca finestre in agenda",async()=>{
+    const duration_minutes=Number(minutes.value),horizon_days=Number(days.value);if(!Number.isInteger(duration_minutes)||duration_minutes<15||duration_minutes>480||!Number.isInteger(horizon_days)||horizon_days<1||horizon_days>7)throw Error("Controlla durata e orizzonte.");
+    const epoch=generation,local=v20GoalEpoch;const v=await call("v20_goal_calendar_plan",{goal_id:g.id,expected_revision:g.revision,duration_minutes,horizon_days,provider:provider.value,confirmed:true});
+    if(!authenticated||epoch!==generation||local!==v20GoalEpoch)return;
+    result.replaceChildren(node("p",v.verified?"Finestre nei calendari selezionati; nessun appuntamento creato.":"Disponibilità non verificabile: non presumere che sia libero.","muted"));
+    for(const item of v.capacity_plan?.steps||[])result.append(row(steps.find(s=>s.id===item.step_id)?.title||"Passo",new Date(item.start_ms).toLocaleString("it-IT")+" – "+new Date(item.end_ms).toLocaleString("it-IT")+(item.deadline_missed?" · oltre scadenza":"")));
+    if(v.capacity_plan?.unscheduled>0)result.append(node("p",v.capacity_plan.unscheduled+" passi non collocabili nelle finestre verificate.","muted"));
+    for(const slot of v.slots||[])result.append(row(new Date(slot.start_ms).toLocaleString("it-IT"),new Date(slot.end_ms).toLocaleTimeString("it-IT")));
+   }),result);el.append(cal);
+  }
+ }
+ return el;
+}
+async function loadV20Goals({background=false}={}){
+ if(background&&goalWorkspaceEditing()){ $("v20-goal-status").textContent="Aggiornamento automatico sospeso durante la modifica o la consultazione. Usa Aggiorna quando hai finito.";return; }
+ const epoch=generation,local=++v20GoalEpoch;
+ try{
+  const [v,p]=await Promise.all([call("v20_goals_list",{offset:v20GoalOffset}),call("v18_projects")]);
+  if(!authenticated||epoch!==generation||local!==v20GoalEpoch||(background&&goalWorkspaceEditing()))return;
+  const picker=$("v20-goal-project"),selected=picker.value;picker.replaceChildren(benchmarkOption("","Nessun progetto"),...(p.projects||[]).map(x=>benchmarkOption(x.record_id,x.data.name)));picker.value=selected;
+  const root=$("v20-goal-list");root.replaceChildren(...(v.goals||[]).map(goalCard));v20GoalDraftDirty=false;if(!v.goals?.length)root.append(node("p","Nessun obiettivo.","muted"));
+  v20GoalNext=v.next_offset??null;$("v20-goals-prev").disabled=v20GoalOffset===0;$("v20-goals-next").disabled=v20GoalNext===null;
+  $("v20-goal-status").textContent="Pianificazione · "+v.total+" obiettivi · invii solo con autorizzazione esplicita";
+ }catch(e){if(epoch===generation&&local===v20GoalEpoch&&(!background||!goalWorkspaceEditing()))$("v20-goal-status").textContent=e.message;}
+}
+$("v20-goals-refresh").onclick=()=>manage($("v20-goals-refresh"),async()=>{if(v20GoalDraftDirty&&!window.confirm("Aggiornare i dati e scartare le modifiche non salvate?"))return;await loadV20Goals()});
+$("v20-operations-refresh").onclick=()=>manage($("v20-operations-refresh"),async()=>{
+ const epoch=generation;const v=await call("v20_operational_history",{});if(!authenticated||epoch!==generation)return;
+ const box=$("v20-operations-list");box.replaceChildren();
+ const rows=v.events||[];box.append(node("p",rows.length+" eventi persistiti · "+(v.crash_tail_not_guaranteed?"Gli ultimi eventi prima di un arresto potrebbero non essere persistiti.":""),"muted"));
+ for(const e of rows)box.append(row(e.component+" / "+e.event+" · "+e.code,new Date(e.at).toLocaleString("it-IT")+" · "+e.level+" · "+e.elapsed_ms+" ms · "+e.count));
+});
+$("v20-goals-prev").onclick=()=>manage($("v20-goals-prev"),async()=>{v20GoalOffset=Math.max(0,v20GoalOffset-10);await loadV20Goals()});
+$("v20-goals-next").onclick=()=>manage($("v20-goals-next"),async()=>{if(v20GoalNext===null)return;v20GoalOffset=v20GoalNext;await loadV20Goals()});
+submit("v20-goal-form",async()=>{
+ const objective=$("v20-goal-objective").value.trim(),project_id=$("v20-goal-project").value||null;
+ const signature=JSON.stringify([objective,project_id]);
+ if(!v20GoalRequest||v20GoalRequest.signature!==signature)v20GoalRequest={signature,id:crypto.randomUUID()};
+ await call("v20_goal_create",{goal_id:v20GoalRequest.id,objective,project_id,confirmed:true});
+ v20GoalRequest=null;v20GoalOffset=0;$("v20-goal-form").reset();await loadV20Goals();notice("Piano creato.");
+});

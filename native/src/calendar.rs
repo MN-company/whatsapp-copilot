@@ -426,16 +426,77 @@ fn requested_range(v:&Value)->Result<(DateTime<Utc>,DateTime<Utc>)>{
     let b=DateTime::parse_from_rfc3339(v["end"].as_str().context("end required")?)?.with_timezone(&Utc);
     ensure!(b>a&&b-a<=CD::days(31)&&b>Utc::now(),"invalid calendar range");Ok((a,b))
 }
+// Typed adapter registry: only configured provider calendars can be read.
+// "both" is an intersection of verified free time, never an optimistic fallback.
+fn google_selected_ids()->Result<Vec<String>>{
+    let raw=std::env::var("V12_GOOGLE_CALENDAR_IDS").unwrap_or_else(|_|"primary".into());
+    let ids=raw.split(',').map(str::trim).map(str::to_owned).collect::<Vec<_>>();
+    ensure!((1..=5).contains(&ids.len())&&ids.iter().all(|id|!id.is_empty()&&id.len()<=256&&!id.chars().any(char::is_control))&&ids.iter().collect::<HashSet<_>>().len()==ids.len(),"invalid configured Google calendar scope");
+    Ok(ids)
+}
+async fn goal_provider(c:&Calendar,provider:&str,start:&str,end:&str)->Result<Value>{
+    let (a,b)=requested_range(&json!({"start":start,"end":end}))?;
+    match provider{
+        "icloud"=>{
+            let revision=crate::credentials::revision("ICLOUD_CALENDAR");
+            let selection=selection_read(c)?.map(|s|s.revision);
+            let urls=selected(c).await?;
+            let ids=urls.keys().cloned().collect::<Vec<_>>();
+            let result=call_context(c,&json!({"provider":provider,"start":start,"end":end,"calendar_ids":ids})).await?;
+            let state=c.apple.lock().await;
+            ensure!(crate::credentials::revision("ICLOUD_CALENDAR")==revision&&selection_read(c)?.map(|s|s.revision)==selection&&collections(c,&state)?==urls,"calendar scope changed during planning");
+            Ok(result)
+        },
+        "google"=>{
+            let ids=google_selected_ids()?;
+            google_call_context(c,&json!({"calendar_ids":ids}),a,b).await
+        },
+        _=>bail!("unsupported calendar adapter")
+    }
+}
+pub(crate) async fn goal_calendar_context(c:&Calendar,provider:&str,start:&str,end:&str)->Result<Value>{
+    match provider{
+        "icloud"|"google"=>goal_provider(c,provider,start,end).await,
+        "both"=>{
+            let apple_revision=crate::credentials::revision("ICLOUD_CALENDAR");let google_revision=crate::credentials::revision("GOOGLE_OAUTH");let selection=selection_read(c)?.map(|s|s.revision);
+            let (apple,google)=tokio::join!(goal_provider(c,"icloud",start,end),goal_provider(c,"google",start,end));
+            let (apple,google)=(apple?,google?);
+            ensure!(crate::credentials::revision("ICLOUD_CALENDAR")==apple_revision&&crate::credentials::revision("GOOGLE_OAUTH")==google_revision&&selection_read(c)?.map(|s|s.revision)==selection,"calendar scope changed during combined planning");
+            let mut busy=apple["busy"].as_array().context("missing iCloud intervals")?.clone();
+            busy.extend(google["busy"].as_array().context("missing Google intervals")?.iter().cloned());
+            // Deduplicate overlaps so the same event on both providers is not counted twice.
+            let mut intervals=Vec::new();
+            for item in busy{
+                let a=DateTime::parse_from_rfc3339(item["start"].as_str().context("missing interval start")?)?.with_timezone(&Utc);
+                let b=DateTime::parse_from_rfc3339(item["end"].as_str().context("missing interval end")?)?.with_timezone(&Utc);
+                ensure!(b>a,"invalid interval");intervals.push((a,b));
+            }
+            intervals.sort_unstable();
+            let mut merged:Vec<(DateTime<Utc>,DateTime<Utc>)>=vec![];
+            for (a,b) in intervals{if let Some(last)=merged.last_mut(){if a<=last.1{last.1=last.1.max(b);continue}}merged.push((a,b));}
+            ensure!(merged.len()<=100,"combined interval limit");
+            let expires=[&apple,&google].iter().map(|v|v["expires_at"].as_str().context("missing expiry").and_then(|t|Ok(DateTime::parse_from_rfc3339(t)?.with_timezone(&Utc)))).collect::<Result<Vec<_>>>()?.into_iter().min().context("missing expiry")?;
+            Ok(json!({"provider":"both","start":start,"end":end,"busy":merged.iter().map(|(a,b)|json!({"start":a.to_rfc3339(),"end":b.to_rfc3339()})).collect::<Vec<_>>(),"expires_at":expires.to_rfc3339(),"event_details_shared":false}))
+        },
+        _=>bail!("unsupported calendar adapter")
+    }
+}
+pub(crate) async fn guardian_adapter_health(c:&Calendar)->Value{
+    let apple=apple_status(c).await;let google=google_status(c).await;
+    json!({"icloud":{"configured":apple["configured"],"credentials_present":apple["credentials_present"],"verified":apple["live_verified"],"selected":apple["calendar_count"]},"google":{"configured":google["configured"],"connected":google["connected"],"selected_scope_valid":google_selected_ids().is_ok()},"external_actions":0})
+}
 pub async fn call_context(c:&Calendar,v:&Value)->Result<Value>{
     let (a,b)=requested_range(v)?;let aliases=v["calendar_ids"].as_array().context("calendar aliases required")?;
     ensure!((1..=5).contains(&aliases.len()),"calendar count");
     if v["provider"]=="google"{return google_call_context(c,v,a,b).await}
     ensure!(v["provider"].is_null()||v["provider"]=="icloud","invalid provider");
+    let revision=crate::credentials::revision("ICLOUD_CALENDAR");let selection=selection_read(c)?.map(|s|s.revision);
     let urls=selected(c).await?;let (u,p)=apple_credentials()?;let mut jobs=Vec::new();
     let mut seen=HashSet::new();
     for alias in aliases{let alias=alias.as_str().context("calendar alias")?;ensure!(seen.insert(alias),"duplicate alias");jobs.push(report_periods(c,&u,&p,urls.get(alias).context("calendar not selected")?,a,b));}
     let mut periods=Vec::new();
     for result in futures_util::future::join_all(jobs).await{periods.extend(result?.1);}
+    ensure!(crate::credentials::revision("ICLOUD_CALENDAR")==revision&&selection_read(c)?.map(|s|s.revision)==selection,"calendar selection or credentials changed");
     periods.sort_by_key(|(x,_)|*x);
     let mut merged:Vec<(DateTime<Utc>,DateTime<Utc>)>=Vec::new();
     for (x,y) in periods{if let Some(last)=merged.last_mut(){if x<=last.1{last.1=last.1.max(y);continue}}merged.push((x,y));}
@@ -549,8 +610,9 @@ async fn google_call_context(c:&Calendar,v:&Value,a:DateTime<Utc>,b:DateTime<Utc
     let aliases=v["calendar_ids"].as_array().context("calendar IDs required")?;
     ensure!((1..=5).contains(&aliases.len()),"calendar count");
     // Only the owner-configured IDs (or primary) may be queried, never an arbitrary calendar.
-    let allowed=std::env::var("V12_GOOGLE_CALENDAR_IDS").unwrap_or_else(|_|"primary".into());
-    let allow=allowed.split(',').map(str::trim).collect::<HashSet<_>>();
+    let revision=crate::credentials::revision("GOOGLE_OAUTH");
+    let allowed=google_selected_ids()?;
+    let allow=allowed.iter().map(String::as_str).collect::<HashSet<_>>();
     let mut ids=Vec::new();for alias in aliases{let id=alias.as_str().context("invalid ID")?;ensure!(allow.contains(id)&&!ids.contains(&id),"calendar not selected");ids.push(id);}
     let r=c.http.post("https://oauth2.googleapis.com/token").form(&[("client_id",id.as_str()),("client_secret",secret.as_str()),("refresh_token",refresh),("grant_type","refresh_token")]).send().await?;
     ensure!(r.status().is_success(),"Google refresh failed");let access:Value=serde_json::from_slice(&limited(r,32_000).await?)?;
@@ -566,6 +628,7 @@ async fn google_call_context(c:&Calendar,v:&Value,a:DateTime<Utc>,b:DateTime<Utc
     busy.sort_by_key(|(x,_)|*x);let mut merged:Vec<(DateTime<Utc>,DateTime<Utc>)>=Vec::new();
     for (x,y) in busy{if let Some(last)=merged.last_mut(){if x<=last.1{last.1=last.1.max(y);continue}}merged.push((x,y));}
     ensure!(merged.len()<=100,"period limit");
+    ensure!(crate::credentials::revision("GOOGLE_OAUTH")==revision&&google_selected_ids()?==allowed,"calendar consent or selected scope changed");
     Ok(json!({"label":"owner-authorized calendar availability","provider":"google","start":a.to_rfc3339(),"end":b.to_rfc3339(),"busy":merged.iter().map(|(x,y)|json!({"start":x.to_rfc3339(),"end":y.to_rfc3339()})).collect::<Vec<_>>(),"expires_at":(Utc::now()+CD::minutes(10)).to_rfc3339(),"event_details_shared":false}))
 }
 async fn google_status(c:&Calendar)->Value{
@@ -613,14 +676,19 @@ pub async fn availability_worker(s:Arc<App>){
             let result=tokio::time::timeout(Duration::from_secs(40),probe(&s.calendar)).await;
             match result{
                 Ok(Ok(v)) if v["live_verified"]==true=>Outcome::Healthy,
-                Ok(Ok(_))=>{
-                    // Re-discover only when auto-discovery is already authorized.
-                    // Never expand a fixed explicit calendar collection.
+                _=>{
+                    // A temporary REPORT or discovery failure does not invalidate the
+                    // owner-approved URL mapping. A stale credential revision still
+                    // fails closed in collections(); a failed probe never proves free time.
                     let mut a=s.calendar.apple.lock().await;
-                    if auto_discover()&&(crate::credentials::dashboard_managed("ICLOUD_CALENDAR")||std::env::var("ICLOUD_CALENDAR_COLLECTIONS").unwrap_or_default().is_empty()){a.collections.clear();a.names.clear();}
+                    a.last_probe=None;
+                    if auto_discover()&&crate::credentials::dashboard_managed("ICLOUD_CALENDAR"){
+                        // Only refresh already-selected aliases. Keep the prior mapping
+                        // if discovery is incomplete, so the next REPORT can recover.
+                        let _=tokio::time::timeout(Duration::from_secs(22),refresh_apple(&s.calendar,&mut a)).await;
+                    }
                     Outcome::Failed
-                },
-                _=>{let mut a=s.calendar.apple.lock().await;a.last_probe=None;if auto_discover()&&(crate::credentials::dashboard_managed("ICLOUD_CALENDAR")||std::env::var("ICLOUD_CALENDAR_COLLECTIONS").unwrap_or_default().is_empty()){a.collections.clear();a.names.clear();}Outcome::Failed}
+                }
             }
         };
         let delay=s.guardian.finish("calendar_availability",outcome);

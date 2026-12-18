@@ -66,3 +66,17 @@ html.privacy-shield-active body::before{content:"Bea · contenuti nascosti";visi
 .ai-section form{border-top:1px solid var(--line);padding-top:12px}
 .candidate-grid{display:grid;gap:8px}.candidate-row{display:grid;grid-template-columns: minmax(0,1.3fr) minmax(0,1fr);gap:10px}.candidate-row label{margin:0;font-size:13px;font-weight:600}.candidate-row input{width:100%;margin:5px 0 0}
 @media(max-width:480px){.candidate-row{grid-template-columns:1fr;gap:3px;padding-bottom:10px;border-bottom:1px solid var(--line)}}
+
+/* V20 goals: direct, task-oriented workspace. */
+.goals-panel{display:grid;gap:14px;margin-bottom:16px}
+#v20-goal-form{display:grid;gap:8px;grid-template-columns: minmax(0,2fr) minmax(0,1fr)}
+#v20-goal-form label[for="v20-goal-objective"]{grid-column:1/-1}
+#v20-goal-objective{grid-column:1/-1;min-height:70px}
+#v20-goal-form label[for="v20-goal-project"]{grid-column:1/-1}
+#v20-goal-project{min-width:0}
+#v20-goal-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:12px}
+.goal-card{display:grid;gap:8px;border:1px solid var(--line);border-radius:16px;padding:14px;min-width:0;align-content:start}
+.goal-card h3{margin:0;overflow-wrap:anywhere;letter-spacing:-.02em}
+@media(max-width:600px){#v20-goal-form{grid-template-columns:1fr}}
+
+.goal-scenario{border-top:1px solid var(--line);padding-top:10px;display:grid;gap:8px}.goal-scenario label{display:flex;gap:8px;align-items:center;margin:0}.goal-scenario input{width:85px;margin:0}

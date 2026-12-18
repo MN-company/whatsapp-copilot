@@ -282,7 +282,8 @@ fn run_status(c:&mut SqliteConnection,id:&str)->Result<Value>{
  let correct=results.iter().filter(|x|x["correct"]==true).count();
  let failures=results.iter().filter(|x|x["state"]!="uncertain"&&x["predicted"].is_null()).count();
  let attempted=results.len();
- Ok(json!({"run_id":r.id,"model":r.model,"suite":r.suite,"total":CASES.len(),"attempted":attempted,"correct":correct,"failures":failures,"uncertain":claimed,"complete":attempted==CASES.len()&&claimed==0,"results":results,"qualification_automatic":false,"live_history_used":false}))
+ let mut latency=results.iter().filter_map(|x|x["latency_ms"].as_u64()).collect::<Vec<_>>();latency.sort_unstable();let samples=latency.len();let p95=if samples==0{None}else{Some(latency[(samples*95).div_ceil(100)-1])};
+ Ok(json!({"run_id":r.id,"latency_samples":samples,"p95_ms":p95,"cost_verified":false,"model":r.model,"suite":r.suite,"total":CASES.len(),"attempted":attempted,"correct":correct,"failures":failures,"uncertain":claimed,"complete":attempted==CASES.len()&&claimed==0,"results":results,"qualification_automatic":false,"live_history_used":false}))
 }
 pub fn progress(st:&Store,id:&str)->Result<Value>{ensure!(valid_run_id(id),"invalid run id");let mut c=st.read()?;run_status(&mut *c,id)}
 fn claim(st:&Store,id:&str)->Result<Option<usize>>{

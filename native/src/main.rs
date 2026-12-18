@@ -48,6 +48,7 @@ mod contact_rank;
 mod live_queue;
 mod intent;
 mod telemetry;
+mod ops_log;
 mod people;
 mod context_engine;
 mod reply_quality;
@@ -65,6 +66,7 @@ mod memory_consolidation;
 mod memory_backfill;
 mod permission_engine;
 mod coordination;
+mod goals;
 mod proactive;
 mod cost_router;
 mod cost_ledger;
@@ -106,9 +108,9 @@ struct Observer { connected:Arc<AtomicBool>, qr:Qr, offers:Offers, seen_offers:M
 impl EventHandler for Observer {
     fn handle_event(&self,event:Arc<Event>) {
         match &*event {
-            Event::Connected(_) => { println!("v13: WhatsApp connected"); autopilot::transition_ready(&self.live_ready,autopilot::ReadinessEvent::Connected); self.connected.store(true,Ordering::Release);events::publish("connection"); if let Ok(mut q)=self.qr.lock(){*q=None;} }
+            Event::Connected(_) => { ops_log::emit("whatsapp","connection","connected",1,0); autopilot::transition_ready(&self.live_ready,autopilot::ReadinessEvent::Connected); self.connected.store(true,Ordering::Release);events::publish("connection"); if let Ok(mut q)=self.qr.lock(){*q=None;} }
             Event::Disconnected(_) | Event::LoggedOut(_) => {
-                println!("v13: WhatsApp disconnected"); autopilot::transition_ready(&self.live_ready,autopilot::ReadinessEvent::Interrupted);self.connected.store(false,Ordering::Release);events::publish("connection");
+                ops_log::emit("whatsapp","connection","disconnected",1,0); autopilot::transition_ready(&self.live_ready,autopilot::ReadinessEvent::Interrupted);self.connected.store(false,Ordering::Release);events::publish("connection");
                 if let Ok(mut q)=self.qr.lock(){*q=None;}
                 if let Ok(mut o)=self.offers.lock(){o.clear();}
             }
@@ -116,7 +118,7 @@ impl EventHandler for Observer {
                 let job=history::Job{event:event.clone(),own_pn:self.client.pn().map(|j|j.to_string()),own_lid:self.client.lid().map(|j|j.to_string())};
                 if self.history_jobs.try_send(job).is_err(){self.errors.fetch_add(1,Ordering::Relaxed);}
             }
-            Event::OfflineSyncCompleted(_)=>{autopilot::transition_ready(&self.live_ready,autopilot::ReadinessEvent::OfflineComplete);println!("v13: offline sync completed; live event gate open");
+            Event::OfflineSyncCompleted(_)=>{autopilot::transition_ready(&self.live_ready,autopilot::ReadinessEvent::OfflineComplete);ops_log::emit("whatsapp","sync","live_gate_open",1,0);
                 let client=self.client.clone();let store=self.store.clone();
                 tokio::spawn(async move{
                     crate::reads::refresh_groups(&client,&store).await;
@@ -128,7 +130,7 @@ impl EventHandler for Observer {
                     }
                 });
             }
-            Event::OfflineSyncInterrupted(_)=>{autopilot::transition_ready(&self.live_ready,autopilot::ReadinessEvent::Interrupted);println!("v13: offline sync interrupted; live event gate closed");}
+            Event::OfflineSyncInterrupted(_)=>{autopilot::transition_ready(&self.live_ready,autopilot::ReadinessEvent::Interrupted);ops_log::emit("whatsapp","sync","live_gate_closed",1,0);}
             Event::Messages(batch) if autopilot::enabled()||learning::enabled()||organizer::self_enabled()=>{
                 for m in batch.iter(){
                     if !autopilot::allow_live_event(self.live_ready.load(Ordering::Acquire)&&self.connected.load(Ordering::Acquire),matches!(batch.origin,BatchOrigin::Live),m.info.is_offline){continue}
@@ -301,6 +303,11 @@ async fn send(State(s):State<Arc<App>>,Json(q):Json<Send>)->ApiResult<Json<Value
     let fp=store::fingerprint("send",&operation_args);
     // Preserve previous plain-text request fingerprints and never redispatch a claimed operation.
     if let Some(v)=s.store.replay(&q.request_id,&fp).map_err(|_|StatusCode::CONFLICT)?{return Ok(Json(v))}
+    // Reject forged goal request IDs before reserving their native journal slot.
+    if q.request_id.starts_with("goal-"){
+        if !mentions.is_empty()||q.quoted_message_id.is_some(){return Err(StatusCode::FORBIDDEN)}
+        crate::goals::authorize_claimed_dispatch(&s.store,&q.request_id,&jid.to_string(),&q.text,chrono::Utc::now().timestamp_millis()).map_err(|_|StatusCode::FORBIDDEN)?;
+    }
     let payload=outgoing_message(&s,&jid,&q.text,mentions,q.quoted_message_id.as_deref())?;
     let store=s.store.clone();let id=q.request_id.clone();let fp2=fp.clone();
     let claimed=tokio::task::spawn_blocking(move||store.claim_bound(&id,&fp2)).await.map_err(|_|StatusCode::INTERNAL_SERVER_ERROR)?.map_err(|_|StatusCode::CONFLICT)?;
@@ -310,7 +317,15 @@ async fn send(State(s):State<Arc<App>>,Json(q):Json<Send>)->ApiResult<Json<Value
     let id=q.request_id;
     if let Err(e)=allow_write(&s){let _=store.finish(&id,"blocked_before_dispatch","");return Err(e)}
     // Detached task finishes the journal even if HTTP client disconnects.
+    let live_app=s.clone();
     let task=tokio::spawn(async move {
+        // A detached request may have outlived the global pause or connection.
+        if let Err(e)=allow_write(&live_app){store.finish(&id,"blocked_before_dispatch","").map_err(|_|StatusCode::INTERNAL_SERVER_ERROR)?;return Err(e)}
+        // Goal-originated sends must still have their exact persisted authorization.
+        if crate::goals::authorize_claimed_dispatch(&store,&id,&chat,&q.text,chrono::Utc::now().timestamp_millis()).is_err(){
+            store.finish(&id,"blocked_before_dispatch","").map_err(|_|StatusCode::INTERNAL_SERVER_ERROR)?;
+            return Err(StatusCode::FORBIDDEN);
+        }
         let (state,remote)=match tokio::time::timeout(Duration::from_secs(30),client.send_message(jid,payload)).await {
             Ok(Ok(sent))=>("accepted",sent.message_id.to_string()),_=>("unknown_no_retry",String::new())
         };
@@ -454,10 +469,15 @@ async fn dial(State(s):State<Arc<App>>,Json(q):Json<Dial>)->ApiResult<Json<Value
     let handle=match tokio::time::timeout(Duration::from_secs(30),voip.call(&peer).audio(rx,out_tx).start()).await{Ok(Ok(h))=>h,Err(_)=>{let _=s.store.finish(&request_id,"unknown_no_retry","");return Err(dial_failure(&s,"voip_setup_timeout",StatusCode::GATEWAY_TIMEOUT))},Ok(Err(e))=>{let _=s.store.finish(&request_id,"unknown_no_retry","");return Err(dial_failure(&s,voip_failure_stage(&e),StatusCode::BAD_GATEWAY))}};
     let ai=session.is_some();
     let id=register_call(s.clone(),&mut slot,handle,tx.clone(),out_rx.clone(),ai,&recipient,"outbound",duration).await?;
-    if s.store.finish(&request_id,"offer_sent",&id).is_err(){if let Some(c)=slot.as_ref(){let _=c.handle.terminate().await;}return Err(StatusCode::INTERNAL_SERVER_ERROR)}
-    if let Some(session)=session{let h=slot.as_ref().unwrap().handle.clone();start_ai(h,session,out_rx,tx,flush,s.store.clone(),id.clone(),ring);}
-    let _=s.store.dash_save("last_outbound_call_attempt",&json!({"stage":"offer_sent","at":chrono::Utc::now().timestamp(),"call_started":true}));
-    Ok(Json(json!({"call_id":id,"state":"offer_sent","media_verified":false})))
+    let h=slot.as_ref().ok_or(StatusCode::INTERNAL_SERVER_ERROR)?.handle.clone();
+    if let Some(session)=session{start_ai(h.clone(),session,out_rx,tx,flush,s.store.clone(),id.clone(),ring);}
+    drop(slot);
+    // A dormant handle is not proof of relay setup. Catch immediate failure.
+    let ended_early=tokio::time::timeout(Duration::from_millis(900),h.wait_ended()).await.is_ok();
+    let state=if ended_early&&!h.media_connected(){"ended_before_media"}else{"offer_sent"};
+    if s.store.finish(&request_id,state,&id).is_err(){let _=h.terminate().await;return Err(StatusCode::INTERNAL_SERVER_ERROR)}
+    let _=s.store.dash_save("last_outbound_call_attempt",&json!({"stage":state,"at":chrono::Utc::now().timestamp(),"call_started":state=="offer_sent","offer_dispatched":true,"retry_unknown":false}));
+    Ok(Json(json!({"call_id":id,"state":state,"media_verified":false,"offer_dispatched":true,"retry_unknown":false})))
 }
 #[derive(Deserialize)]struct Answer{objective:Option<String>}
 async fn answer(State(s):State<Arc<App>>,Path(id):Path<String>,Json(q):Json<Answer>)->ApiResult<Json<Value>>{
@@ -508,6 +528,23 @@ fn media_setup_detail(reason:&str)->(&'static str,Option<u16>){
     // Classify well-known backend/codec preconditions without ever persisting
     // raw provider strings (which can contain identifiers or private payloads).
     let normalized=reason.to_ascii_lowercase();
+    for (needle,category) in [
+        ("relay has no endpoints","relay_no_endpoints"),
+        ("relay endpoint has no ipv4 address","relay_no_ipv4"),
+        ("relay endpoint is not a valid ipv4 address","relay_invalid_ipv4"),
+        ("relay has no token #","relay_missing_token"),
+        ("relay has no <key>","relay_missing_integrity_key"),
+        ("unsupported warp mi tag length","relay_unsupported_integrity_tag"),
+        ("callkey too short","media_invalid_call_key"),
+        ("connection dropped before offer ack","offer_ack_connection_dropped"),
+        ("connection changed during call setup","connection_changed"),
+        ("relay transport connect failed","relay_transport_connect_failed"),
+        ("no relay media transport","relay_transport_unavailable"),
+        ("pcm mlow audio requires","media_codec_unavailable"),
+        ("pcm audio is supported only","media_codec_unavailable"),
+        ("audio format contains a zero","media_invalid_audio_format"),
+        ("no voip media backend is installed","media_backend_not_configured"),
+    ]{if normalized.contains(needle){return (category,None)}}
     if normalized.contains("no backend") || normalized.contains("backend not configured") {
         return ("media_backend_not_configured",None)
     }
@@ -538,7 +575,7 @@ async fn record_call_events(handle:Arc<CallHandle>,mut events:whatsapp_rust::voi
     let mut setup_detail=None;
     let mut record=|event:&whatsapp_rust::voip::CallEvent|{
         if let Some(code)=voice_event_code(event){let n=counts.entry(code).or_default();*n=n.saturating_add(1);}
-        if let whatsapp_rust::voip::CallEvent::MediaSetupFailed(reason)=event{let (category,status)=media_setup_detail(reason);setup_detail=Some(json!({"category":category,"server_status":status}));}
+        if let whatsapp_rust::voip::CallEvent::MediaSetupFailed(reason)=event{let (category,status)=media_setup_detail(reason);ops_log::emit("voice","media_setup_failed",category,status.unwrap_or(0) as u64,0);setup_detail=Some(json!({"category":category,"server_status":status}));}
     };
     loop{
         tokio::select!{
@@ -593,6 +630,7 @@ fn main()->Result<()> {
         println!("{}",external_backup::restore_file(&source,dest)?);
         return Ok(())
     }
+    if std::env::args().nth(1).as_deref()==Some("guardian-qualification-test"){return guardian::qualification_test()}
     if std::env::args().nth(1).as_deref()==Some("document-sandbox-test"){return document_sandbox::self_test()}
     if std::env::args().nth(1).as_deref()==Some("document-qualification-test"){return documents::qualification_test()}
     if std::env::args().nth(1).as_deref()==Some("media-sandbox-test"){return media_sandbox::self_test()}
@@ -640,7 +678,7 @@ async fn run_once()->Result<bool> {
         let lock=OpenOptions::new().create(true).truncate(false).read(true).write(true).mode(0o600).open(root.join("owner.lock"))?;lock.try_lock_exclusive()?;
         let s=Store::open(&root.join("copilot-rust.db"))?;let result=if std::env::args().nth(1).as_deref()==Some("import-workspace"){import::import_workspace(&s,&source)?}else{import::import(&s,&source)?};println!("{}",result);drop(lock);return Ok(false)
     }
-    println!("v13: starting native runtime");
+    ops_log::emit("runtime","startup","starting",1,0);
     let token=std::env::var("V12_OPERATOR_TOKEN").context("V12_OPERATOR_TOKEN required")?;
     anyhow::ensure!(token.len()>=32,"operator token too short");
     let mcp_token=std::env::var("COPILOT_MCP_TOKEN").context("MCP token required")?;
@@ -707,6 +745,7 @@ async fn run_once()->Result<bool> {
     let _autopilot=tokio::spawn(autopilot::run(state.clone(),job_rx));
     let _organizer=tokio::spawn(organizer::run(state.clone()));
     let _proactive=tokio::spawn(guardian::supervise_local(state.clone(),"proactive_shadow",proactive::run));
+    let _goal_dispatch=tokio::spawn(guardian::supervise_local(state.clone(),"goal_dispatch",goals::run_scheduler));
     let _memory_index=tokio::spawn(guardian::supervise_local(state.clone(),"semantic_index",semantic::index_worker));
     let _identity_index=tokio::spawn(people::identity_worker(state.clone()));
     let _style_training=tokio::spawn(guardian::supervise_local(state.clone(),"style_training",style_training::run));
@@ -714,7 +753,7 @@ async fn run_once()->Result<bool> {
     let _selfchat=tokio::spawn(organizer::run_self(state.clone(),self_rx));
     let _webhook=tokio::spawn(webhook::run(state.store.clone()));
     struct AbortWorkers(Vec<tokio::task::AbortHandle>);impl Drop for AbortWorkers{fn drop(&mut self){for h in &self.0{h.abort();}}}
-    let _workers=AbortWorkers(vec![_webhook.abort_handle(),_history.abort_handle(),_guardian_monitor.abort_handle(),_adaptive_feedback.abort_handle(),_memory_consolidation.abort_handle(),_memory_backfill.abort_handle(),_learning_queue.abort_handle(),_group_directory.abort_handle(),_backup.abort_handle(),_push.abort_handle(),_monitor.abort_handle(),_auto.abort_handle(),_autopilot.abort_handle(),_organizer.abort_handle(),_memory_index.abort_handle(),_identity_index.abort_handle(),_style_training.abort_handle(),_calendar_availability.abort_handle(),_bark.abort_handle(),_icloud_contacts.abort_handle(),_selfchat.abort_handle()]);
+    let _workers=AbortWorkers(vec![_webhook.abort_handle(),_history.abort_handle(),_guardian_monitor.abort_handle(),_proactive.abort_handle(),_goal_dispatch.abort_handle(),_adaptive_feedback.abort_handle(),_memory_consolidation.abort_handle(),_memory_backfill.abort_handle(),_learning_queue.abort_handle(),_group_directory.abort_handle(),_backup.abort_handle(),_push.abort_handle(),_monitor.abort_handle(),_auto.abort_handle(),_autopilot.abort_handle(),_organizer.abort_handle(),_memory_index.abort_handle(),_identity_index.abort_handle(),_style_training.abort_handle(),_calendar_availability.abort_handle(),_bark.abort_handle(),_icloud_contacts.abort_handle(),_selfchat.abort_handle()]);
     let app=Router::new().route("/mcp",post(mcp::handle)).route("/mcp/",post(mcp::handle)).route("/mcp/compact",post(mcp::handle)).route("/mcp/compact/",post(mcp::handle)).route("/mcp/adaptive",post(mcp::handle)).route("/mcp/adaptive/",post(mcp::handle)).route("/mcp/full",post(mcp::handle)).route("/mcp/full/",post(mcp::handle)).route("/v12/pair.svg",get(operator::qr_svg)).route("/v12/health",get(health)).route("/v12/pair",get(pairing)).route("/v12/messages",get(recent)).route("/v12/send",post(send)).route("/v12/offers",get(pending_offers)).route("/v12/calls",post(dial)).route("/v12/calls/{id}/accept",post(answer)).route("/v12/calls/{id}/end",post(end)).route("/v12/calls/{id}/audio",post(audio_in).get(audio_out)).layer(axum::extract::DefaultBodyLimit::max(7_000_000)).layer(middleware::from_fn_with_state(state.clone(),auth)).with_state(state.clone()).merge(operator::public_routes()).merge(dashboard::routes(state.clone())).merge(calendar::routes(state.clone())).merge(client_api::routes(state.clone())).merge(rest_api::routes(state.clone())).merge(Router::new().route("/readyz",get(|State(s):State<Arc<App>>|async move{if s.connected.load(Ordering::Acquire){StatusCode::OK}else{StatusCode::SERVICE_UNAVAILABLE}})).with_state(state.clone()));
     let mut handle=bot.spawn();
     println!("v13: HTTP serving on {bind}:{port}");
@@ -787,6 +826,8 @@ mod contextual_send_tests {
   assert_eq!(media_setup_detail("the server did not ack the offer in time"),("offer_ack_timeout",None));
   assert_eq!(media_setup_detail("No backend configured"),("media_backend_not_configured",None));
   assert_eq!(media_setup_detail("unsupported codec: Opus"),("media_codec_unavailable",None));
+  assert_eq!(media_setup_detail("call setup failed: relay setup failed: relay has no token #5"),("relay_missing_token",None));
+  assert_eq!(media_setup_detail("relay transport connect failed: private address"),("relay_transport_connect_failed",None));
   assert_eq!(media_setup_detail("private fixture"),("media_backend_failure",None));
  }
 }

@@ -67,6 +67,18 @@ pub(crate) fn normalize(c:&mut SqliteConnection,k:&str,data:&mut Value)->Result<
     }
     Ok(chat)
 }
+// Caller owns the transaction and has checked the exact goal/owner revision.
+pub(crate) fn complete_goal_work(c:&mut SqliteConnection,id:&str,project:&str,expected_fingerprint:&str,at:i64)->Result<()>{
+    let old=get(c,"work",id)?.context("work unavailable")?;
+    let mut data:Value=serde_json::from_str(&old.payload)?;
+    let fp=crate::assistant::hash(&json!({"id":old.id,"chat":old.chat,"revision":old.updated_ms,"data":data}));
+    ensure!(fp==expected_fingerprint&&data["project_id"].as_str()==Some(project),"work source changed");
+    ensure!(data["owner"]=="me"&&matches!(data["state"].as_str(),Some("open"|"snoozed")),"only owner work can be completed");
+    data["state"]=json!("done");let chat=normalize(c,"work",&mut data)?;
+    let n=sql_query("UPDATE records SET payload=?,chat=?,updated_ms=? WHERE kind='work' AND id=? AND updated_ms=?").bind::<Text,_>(data.to_string()).bind::<Text,_>(chat).bind::<BigInt,_>(at.max(old.updated_ms.saturating_add(1))).bind::<Text,_>(id).bind::<BigInt,_>(old.updated_ms).execute(c)?;
+    ensure!(n==1,"work revision conflict");sql_query("DELETE FROM memory_vectors WHERE kind='work' AND id=?").bind::<Text,_>(id).execute(c)?;
+    audit(c,"work",id,"goal_work_completed")?;Ok(())
+}
 // Resolve a display label locally; identity never inherits another chat's grants.
 pub(crate) fn owner_global_eligible(d:&Value)->bool{
     d["subject"]=="owner"&&!d["chat_jid"].as_str().is_some_and(crate::autopilot::group_chat)&&d["source_invalidated"]!=true&&d["status"]=="active"

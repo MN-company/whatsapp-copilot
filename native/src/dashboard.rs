@@ -392,7 +392,7 @@ async fn dispatch(s:Arc<App>,a:Value)->Result<Value>{
         "v18_free_models_status"=>crate::free_provider::status(&s.store),
         "v18_free_models_save"=>{ensure!(a["confirmed"]==true,"explicit owner provider and privacy approval required");crate::free_provider::configure(&s.store,a["expected_revision"].as_i64().context("revision required")?,a["enabled"].as_bool().context("enabled required")?,a["hybrid"].as_bool().unwrap_or(false),&a["candidates"],&a["extractor"],&a["reviewer"]).await},
         "v18_extensions_status"=>crate::command_engine::extension_status(&s.store),
-        "v18_extensions_save"=>{ensure!(a["confirmed"]==true,"explicit owner extension configuration required");crate::command_engine::save_extensions(&s.store,&a["extensions"],a["expected_revision"].as_i64().context("revision required")?)},
+        "v18_extensions_save"=>anyhow::bail!("owner transaction required"),
         "v18_benchmark_runs"=>crate::model_benchmark::runs(&s.store),
         "v18_benchmark_start"=>{ensure!(a["confirmed"]==true,"explicit synthetic benchmark required");crate::model_benchmark::start_run(&s.store,a["model"].as_str().context("model required")?)},
         "v18_benchmark_progress"=>crate::model_benchmark::progress(&s.store,a["run_id"].as_str().context("run required")?),
@@ -694,8 +694,31 @@ async fn endpoint(State(s):State<Arc<App>>,h:HeaderMap,Json(a):Json<Value>)->Res
         let result=if action=="v18_calendar_selection_list"{crate::calendar::dashboard_selection_list(&s.calendar).await}else{crate::calendar::dashboard_selection_save(&s.calendar,&a,&OwnerSession{origin,key:&k,token:old}).await};
         return match result{Ok(v)=>{if action=="v18_calendar_selection_save"{crate::events::publish("integrations");}response(StatusCode::OK,v)},Err(_)=>response(StatusCode::CONFLICT,json!({"error":"Selezione non disponibile. Configura iCloud nelle Connessioni, ricarica i calendari e riprova."}))}
     }
+    if action=="v20_operational_history"{
+        if !session||account.is_none(){return response(StatusCode::FORBIDDEN,json!({"error":"Serve una sessione personale autenticata"}))}
+        let owner=OwnerSession{origin,key:&k,token:old};
+        let result=(||->Result<Value>{let mut c=s.store.read()?;owner.require(&mut c)?;drop(c);crate::ops_log::history(&s.store,100)})();
+        return match result{Ok(v)=>response(StatusCode::OK,v),Err(_)=>response(StatusCode::CONFLICT,json!({"error":"Registro non disponibile."}))}
+    }
+    // V20 owner goals use the same origin-bound session and transaction guard
+    // as managed credentials; they cannot be mutated through MCP or legacy tokens.
+    if action.starts_with("v20_goal"){
+        if !session||account.is_none(){return response(StatusCode::FORBIDDEN,json!({"error":"Serve una sessione personale autenticata"}))}
+        let owner=OwnerSession{origin,key:&k,token:old};
+        let result=if action=="v20_goal_follow_up_send"{crate::goals::execute_follow_up(&s,&owner,&a).await}else if action=="v20_goal_disclosure_send"{crate::goals::execute_share(&s,&owner,&a).await}else if action=="v20_goal_calendar_plan"{crate::goals::calendar_plan(&s,&owner,&a).await}else if action=="v20_goal_group_snapshot"{crate::goals::group_snapshot(&s,&owner,&a).await}else{crate::goals::dispatch(&s.store,&owner,action,&a)};
+        return match result{
+            Ok(v)=>response(StatusCode::OK,v),
+            Err(_)=>response(StatusCode::CONFLICT,json!({"error":"Obiettivo non disponibile, modifica in conflitto o piano da aggiornare."}))
+        }
+    }
+    if action=="v18_extensions_save"{
+        if !session||account.is_none()||a["confirmed"]!=true{return response(StatusCode::FORBIDDEN,json!({"error":"Serve una sessione personale autenticata e la conferma"}))}
+        let owner=OwnerSession{origin,key:&k,token:old};
+        let result=a["expected_revision"].as_i64().context("revision required").and_then(|rev|crate::command_engine::save_extensions_owner(&s.store,&owner,&a["extensions"],rev));
+        return match result{Ok(v)=>response(StatusCode::OK,v),Err(_)=>response(StatusCode::CONFLICT,json!({"error":"Configurazione o sessione cambiata."}))}
+    }
     // Managed-key administration is never available to a legacy operator bearer.
-    if action.starts_with("integrator_")&&(!session||account.is_none()){return response(StatusCode::FORBIDDEN,json!({"error":"Serve una sessione personale autenticata"}))}
+    if (action.starts_with("integrator_")||action=="v18_extensions_save")&&(!session||account.is_none()){return response(StatusCode::FORBIDDEN,json!({"error":"Serve una sessione personale autenticata"}))}
     match dispatch(s,a).await{Ok(v)=>response(StatusCode::OK,v),Err(e)=>{let (status,code,message,recovery)=super::intent::public_error(&e.to_string());response(status,json!({"error":message,"code":code,"recovery":recovery,"execution_status":"check_operation_if_write"}))}}
 }
 mod stream;

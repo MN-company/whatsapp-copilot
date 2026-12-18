@@ -61,8 +61,18 @@ pub async fn run(s:Arc<App>){
   s.guardian.begin("proactive_shadow");
   let (outcome,delay)=if !s.guardian.maintenance_allowed(){(Outcome::Skipped,None)}else{
    let st=s.store.clone();
-   match tokio::task::spawn_blocking(move||scan(&st,chrono::Utc::now().timestamp_millis())).await{
-    Ok(Ok(n))=>{if n>0{crate::events::publish("work");}(Outcome::Healthy,if n>=BATCH as usize{Some(15)}else{None})},
+   match tokio::task::spawn_blocking(move||{
+    let now=chrono::Utc::now().timestamp_millis();
+    // Independently commit both bounded local scans; neither can send messages.
+    let work=scan(&st,now);
+    let goals=crate::goals::scan_notices(&st,now);
+    (work,goals)
+   }).await{
+    Ok((work,goals))=>{
+     let n=work.as_ref().copied().unwrap_or(0);
+     if n>0||goals.as_ref().is_ok_and(|g|*g>0){crate::events::publish("work");}
+     (if work.is_ok()&&goals.is_ok(){Outcome::Healthy}else{Outcome::Failed},if n>=BATCH as usize{Some(15)}else{None})
+    },
     _=>(Outcome::Failed,None)
    }
   };

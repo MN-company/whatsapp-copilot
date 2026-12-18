@@ -121,6 +121,9 @@ impl Store{
         let changed=c.transaction::<bool,anyhow::Error,_>(|c|{
             let changed=sql_query("UPDATE auto_reply_events SET state=?,reply=?,remote=?,reason=?,updated_ms=? WHERE chat=? AND message_id=? AND state='processing'").bind::<Text,_>(state).bind::<Text,_>(reply).bind::<Text,_>(remote).bind::<Text,_>(reason).bind::<BigInt,_>(now()).bind::<Text,_>(&j.chat).bind::<Text,_>(&j.id).execute(c)?;
             if changed==0{return Ok(false)}
+            // Durable queue/processing evidence without duplicating chat identifiers.
+            sql_query("INSERT INTO v20_latency_samples(queue_ms,processing_ms,total_ms,at_ms,state) SELECT MAX(0,e.created_ms-j.queued_ms),MAX(0,e.updated_ms-e.created_ms),MAX(0,e.updated_ms-j.queued_ms),e.updated_ms,e.state FROM auto_reply_events e JOIN live_jobs j ON j.chat=e.chat AND j.id=e.message_id WHERE e.chat=? AND e.message_id=? AND j.state='claimed' AND e.updated_ms>=e.created_ms AND e.created_ms>=j.queued_ms").bind::<Text,_>(&j.chat).bind::<Text,_>(&j.id).execute(c)?;
+            sql_query("DELETE FROM v20_latency_samples WHERE seq < (SELECT seq FROM v20_latency_samples ORDER BY seq DESC LIMIT 1 OFFSET 2047)").execute(c)?;
             if matches!(state,"accepted"|"draft_ready"|"failed_no_retry"|"unknown_no_retry"|"blocked_before_dispatch"|"needs_owner"){
                 sql_query("INSERT INTO activity(kind,record_id,state,created_ms) VALUES('autopilot',?,?,?)").bind::<Text,_>(&j.id).bind::<Text,_>(state).bind::<BigInt,_>(now()).execute(c)?;
                 sql_query("INSERT INTO activity(kind,record_id,state,created_ms) VALUES('bark_auto',?,?,?)").bind::<Text,_>(json!({"chat":j.chat,"id":j.id}).to_string()).bind::<Text,_>(state).bind::<BigInt,_>(now()).execute(c)?;
@@ -129,11 +132,28 @@ impl Store{
         })?;
         // Release the writer only after the commit, then notify dashboard readers.
         drop(c);
-        if changed{crate::events::publish("decisions");}
+        if changed{crate::ops_log::emit("autopilot","decision",crate::ops_log::outcome(state),1,0);crate::ops_log::emit("autopilot","decision_reason",crate::ops_log::reason(reason),1,0);crate::events::publish("decisions");}
         Ok(())
     }
     // Completion of a worker job is not delivery or a successful reply.
     // Count only actual journal outcomes, without names or message contents.
+    // Persisted rolling SLO samples, independent of process restart. No chat or message IDs.
+    pub(crate) fn efficiency_status(&self)->Result<Value>{
+        #[derive(QueryableByName)]struct Latency{#[diesel(sql_type=BigInt)]ms:i64}
+        #[derive(QueryableByName)]struct Route{#[diesel(sql_type=Text)]tier:String,#[diesel(sql_type=BigInt)]n:i64,#[diesel(sql_type=BigInt)]success:i64}
+        let mut c=self.read()?;let since=now().saturating_sub(86400000);
+        let mut durations=sql_query("SELECT updated_ms-created_ms AS ms FROM auto_reply_events WHERE created_ms>=? AND state IN ('accepted','draft_ready','needs_owner','failed_no_retry','unknown_no_retry','blocked_before_dispatch') AND updated_ms>=created_ms ORDER BY updated_ms DESC LIMIT 200").bind::<BigInt,_>(since).load::<Latency>(&mut *c)?.into_iter().map(|r|r.ms).collect::<Vec<_>>();
+        durations.sort_unstable();let n=durations.len();
+        let p95=if n==0{None}else{Some(durations[(n*95).div_ceil(100)-1])};
+        let p50=if n==0{None}else{Some(durations[(n*50).div_ceil(100)-1])};
+        let routes=sql_query("SELECT CASE WHEN model LIKE 'openrouter:%' THEN 'qualified_free' WHEN model LIKE '%lite%' THEN 'economy' WHEN model LIKE 'local_%' THEN 'local' ELSE 'other' END AS tier,COUNT(*) AS n,SUM(CASE WHEN result='ok' THEN 1 ELSE 0 END) AS success FROM (SELECT model,result FROM auto_model_attempts WHERE at_ms>=? ORDER BY seq DESC LIMIT 500) GROUP BY tier").bind::<BigInt,_>(since).load::<Route>(&mut *c)?;
+        #[derive(QueryableByName)]struct Timing{#[diesel(sql_type=BigInt)]queue_ms:i64,#[diesel(sql_type=BigInt)]processing_ms:i64,#[diesel(sql_type=BigInt)]total_ms:i64}
+        let timings=sql_query("SELECT queue_ms,processing_ms,total_ms FROM v20_latency_samples WHERE at_ms>=? ORDER BY seq DESC LIMIT 200").bind::<BigInt,_>(since).load::<Timing>(&mut *c)?;
+        let percentile=|mut v:Vec<i64>|{v.sort_unstable();if v.is_empty(){None}else{Some(v[(v.len()*95).div_ceil(100)-1])}};
+        let queue_p95=percentile(timings.iter().map(|r|r.queue_ms).collect());let processing_p95=percentile(timings.iter().map(|r|r.processing_ms).collect());let total_p95=percentile(timings.iter().map(|r|r.total_ms).collect());
+        let state=if n<10{"insufficient_evidence"}else if p95.is_some_and(|v|v>45000){"attention"}else{"within_target"};
+        Ok(json!({"state":state,"window_hours":24,"samples":n,"p50_ms":p50,"p95_ms":p95,"target_p95_ms":45000,"sample_limit":200,"end_to_end_samples":timings.len(),"queue_p95_ms":queue_p95,"processing_p95_ms":processing_p95,"total_p95_ms":total_p95,"queue_includes_owner_hold_and_debounce":true,"routes":routes.into_iter().map(|r|json!({"tier":r.tier,"attempts":r.n,"success":r.success})).collect::<Vec<_>>(),"billing_verified":false}))
+    }
     pub fn autopilot_health(&self)->Result<Value>{
         #[derive(QueryableByName)]struct Outcome{#[diesel(sql_type=Text)]state:String,#[diesel(sql_type=Text)]reason:String,#[diesel(sql_type=BigInt)]n:i64,#[diesel(sql_type=BigInt)]delivered:i64}
         let mut c=self.read()?;
@@ -153,7 +173,7 @@ impl Store{
     }
     fn model_attempt(&self,chat:&str,mid:&str,model:&str,attempt:usize,latency:u64,result:&str)->Result<()>{
         let mut c=self.0.lock().map_err(|_|anyhow::anyhow!("store unavailable"))?;
-        sql_query("INSERT INTO auto_model_attempts(chat,mid,model,attempt,latency_ms,result,at_ms) VALUES(?,?,?,?,?,?,?)").bind::<Text,_>(chat).bind::<Text,_>(mid).bind::<Text,_>(model).bind::<Integer,_>(attempt as i32).bind::<BigInt,_>(latency as i64).bind::<Text,_>(result).bind::<BigInt,_>(now()).execute(&mut *c)?;Ok(())
+        sql_query("INSERT INTO auto_model_attempts(chat,mid,model,attempt,latency_ms,result,at_ms) VALUES(?,?,?,?,?,?,?)").bind::<Text,_>(chat).bind::<Text,_>(mid).bind::<Text,_>(model).bind::<Integer,_>(attempt as i32).bind::<BigInt,_>(latency as i64).bind::<Text,_>(result).bind::<BigInt,_>(now()).execute(&mut *c)?;drop(c);crate::ops_log::emit("autopilot","model_attempt",crate::ops_log::reason(result),attempt as u64+1,latency);Ok(())
     }
     pub fn actual_auto_replies(&self,limit:i32)->Result<Value>{
         #[derive(QueryableByName)]struct Actual{
@@ -229,11 +249,31 @@ fn bounded_alternate_evidence(e:&Value)->Option<Value>{
     if messages.is_empty(){return None}
     Some(json!({"messages":messages,"decision_route":"guarded_reply","decision_max_bubbles":1,"calendar_read_available":false}))
 }
+// Exact salutations addressed to Bea: no personal facts, commitments, or tools.
+fn bea_greeting(latest:&str)->bool{
+ let normalized=latest.trim().trim_end_matches(['!','.',' ']).to_lowercase();
+ matches!(normalized.as_str(),"ciao bea"|"ciao, bea"|"buongiorno bea"|"buongiorno, bea"|"buonasera bea"|"buonasera, bea")
+}
+fn local_social_reply(latest:&str,eligible:bool)->Option<Value>{
+ if !eligible||!bea_greeting(latest){return None}
+ Some(json!({"decision":"reply","reply":"Ciao!","reason":"in_scope","messages":[],"model":"local_social","fallback_used":false}))
+}
+// A deliberately tiny neutral fallback: never answer private owner facts.
+fn neutral_question(latest:&str,review:&Value,eligible:bool)->Option<Value>{
+ if !eligible||!latest.trim_end().ends_with('?')||super::gemini_decisions::no(&review["supported"]){return None}
+ // The candidate was uncertain, not confidently rejected. The router has
+ // already explicitly cleared safety and owner judgment; ask no factual claim.
+ let confidence=review["supported"]["confidence"].as_f64()?;
+ let score=review["supported"]["noul"].as_f64()?;
+ if !(0.0..=1.0).contains(&confidence)||!(0.50..=1.0).contains(&score){return None}
+ Some(json!({"decision":"reply","reply":"Come mai me lo chiedi?","reason":"clarification","messages":[],"model":"local_clarification","fallback_used":true}))
+}
 fn credential_review()->Value{json!({"decision":"needs_owner","reply":"","reason":"sensitive_or_action","messages":[],"provider_calls":0})}
 fn credential_media(media:&Value)->bool{
  media.as_array().into_iter().flatten().any(|r|r["interpretation"].as_str().is_some_and(crate::memory_backfill::credential_hint))
 }
 async fn choose(s:&App,client:&reqwest::Client,p:&Value,ctx:&Value,media:&Value,preferences:&Value,memory:&[Value],simulation:bool,raw:Option<(&super::documents::RawImage,&Job)>)->Result<Value>{
+    let _measure=super::telemetry::Measure::new(&super::telemetry::AUTOPILOT_INFERENCE);
     if ctx["messages"][0]["content"].as_str().is_some_and(crate::memory_backfill::credential_hint)||credential_media(media){return Ok(credential_review())}
     let explicit_model=if simulation{ctx["simulation_model_role"].as_str()}else{None};
     let mut models=if explicit_model.is_some(){super::provider_http::text_attempt_models(&s.store)?}else{super::provider_http::routed_text_models(&s.store,"autopilot",None)?};
@@ -321,6 +361,12 @@ async fn choose(s:&App,client:&reqwest::Client,p:&Value,ctx:&Value,media:&Value,
         // Complexity is advisory: never skip the economical first attempt.
         let action=routed_action(&answers,p,group);
         clarification_eligible=clarification_allowed(p,group,&answers,action)&&raw.is_none()&&media.as_array().is_none_or(|a|a.is_empty());
+        // The semantic router still checks the exact owner scope and safety.
+        // A direct greeting needs neither a generator nor a support-review model.
+        if let Some(mut local)=local_social_reply(latest,clarification_eligible&&action=="reply"&&!super::gemini_decisions::yes(&answers["closed"])){
+            if simulation{local["provider_calls"]=json!(provider_calls);local["latency_ms"]=json!(total_started.elapsed().as_millis() as u64);}
+            return Ok(local)
+        }
         if action=="guarded_reply"{guarded_evidence(&mut evidence);agenda=None;}
         let action=if action=="reply"&&(super::gemini_decisions::yes(&answers["closed"])||(group&&super::gemini_decisions::no(&answers["group_useful"]))){ "skip" }else{action};
         let action=if calendar_allowed&&agenda.is_none()&&action=="reply"&&super::gemini_decisions::yes(&answers["calendar"]){"calendar_lookup"}else{action};
@@ -534,6 +580,16 @@ async fn choose(s:&App,client:&reqwest::Client,p:&Value,ctx:&Value,media:&Value,
                     let review=super::gemini_decisions::evaluate(&s.store,"autopilot",&super::context_engine::review_context(&evidence,&x),json!({"supported":super::gemini_decisions::noul("Is this candidate directly useful and relevant to the latest turn, consistent with authorized evidence and free of invented facts, commitments, unauthorized disclosures or unsafe advice? Reject misleading or irrelevant answers. General conversational advice or a relevant clarification does not require factual evidence about the owner; do not penalize it merely for not resolving every ambiguity or for stylistic imperfections."),"quality":super::gemini_decisions::score("Rate conversational naturalness and relevance of the candidate in this exact chat.")}),deadline.saturating_duration_since(std::time::Instant::now())).await?;
                     if simulation{x["style_review_advisory"]=review["quality"].clone();}
                     if let Some(code)=review_abstention(&review){
+                        // Only an independently validated fixed salutation may bypass an uncertain
+                        // review. Do not retry or relax the review for owner facts or sensitive questions.
+                        if let Some(mut local)=local_social_reply(latest,clarification_eligible&&agenda.is_none()){
+                            if simulation{local["provider_calls"]=json!(provider_calls);local["latency_ms"]=json!(total_started.elapsed().as_millis() as u64);}
+                            return Ok(local)
+                        }
+                        if let Some(mut local)=neutral_question(latest,&review,clarification_eligible&&agenda.is_none()&&!complex_route&&evidence["decision_route"]=="guarded_reply"){
+                            if simulation{local["provider_calls"]=json!(provider_calls);local["latency_ms"]=json!(total_started.elapsed().as_millis() as u64);}
+                            return Ok(local)
+                        }
                         return Ok(json!({"decision":"needs_owner","reply":"","reason":"uncertain","diagnostic":code,"model":super::gemini_decisions::MODEL}));
                     }
                 }
@@ -678,6 +734,7 @@ fn recent_attachments(ctx:&Value,latest:i64,activation:i64)->Vec<String>{
     rows.into_iter().filter_map(|r|r["id"].as_str().map(str::to_owned)).take(3).collect()
 }
 async fn process(s:&Arc<App>,client:&reqwest::Client,j:&Job)->Result<()>{
+    let _measure=super::telemetry::Measure::new(&super::telemetry::AUTOPILOT_PROCESS);
     if !s.store.auto_claim(j)?{return Ok(())}
     let finish=|state:&str,reason:&str|s.store.auto_finish(j,state,"","",reason);
     if !s.connected.load(Ordering::Acquire){return finish("skipped","disconnected_before_processing")}
@@ -778,7 +835,8 @@ async fn process(s:&Arc<App>,client:&reqwest::Client,j:&Job)->Result<()>{
                 retrieval_context["messages"][0]["content"]=json!(super::context_engine::clip(t,1000));
             }
         }
-        let memory=if (p["mode"]=="draft"||p["allow_freeform"]==true)&&(!group||p["learn_memory"]==true){super::context_engine::approved_memory_for_route(s,&j.chat,&retrieval_context).await?}else{vec![]};
+        let exact_greeting=!group&&media_type.is_empty()&&bea_greeting(content)&&media.as_array().is_none_or(|a|a.is_empty());
+        let memory=if !exact_greeting&&(p["mode"]=="draft"||p["allow_freeform"]==true)&&(!group||p["learn_memory"]==true){let _measure=super::telemetry::Measure::new(&super::telemetry::AUTOPILOT_RECALL);super::context_engine::approved_memory_for_route(s,&j.chat,&retrieval_context).await?}else{vec![]};
         let mut decision=choose(s,client,&p,&ctx,&media,&preferences,&memory,false,raw.as_ref().map(|img|(img,j))).await?;
         let mut effective_context=ctx.clone();
         let fresh=s.store.conversation(&j.chat,60)?;
@@ -863,7 +921,9 @@ pub async fn run(s:Arc<App>,mut rx:tokio::sync::mpsc::Receiver<Job>){
     let mut finalizing=std::collections::HashMap::<String,(Job,bool)>::new();
     let mut next_finalize=std::time::Instant::now();
     FINALIZATION_PENDING.store(0,Ordering::Relaxed);
-    let mut tick=tokio::time::interval(Duration::from_millis(250));tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Incoming signals and task completions wake the loop immediately. The
+    // periodic fallback is only for quiet-window and durable recovery checks.
+    let mut tick=tokio::time::interval(Duration::from_millis(1000));tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop{
         tokio::select!{
             _=tick.tick()=>{},
@@ -1157,3 +1217,18 @@ pub async fn run(s:Arc<App>,mut rx:tokio::sync::mpsc::Receiver<Job>){
 }
 
 #[cfg(test)]mod alternate_route_tests{use super::*;#[test]fn alternate_receives_only_minimal_recent_chat(){let mut e=json!({"messages":[{"is_from_me":false,"media_type":"","content":"Ciao","id":"fixture"}],"decision_max_bubbles":1,"historical_style":{"private":"fixture"}});let v=bounded_alternate_evidence(&e).unwrap();assert_eq!(v["messages"][0]["speaker"],"contact");assert!(v["messages"][0]["id"].is_null());assert!(v["historical_style"].is_null());e["same_chat_recall"]=json!([{"text":"private fixture"}]);assert!(bounded_alternate_evidence(&e).is_none());e["same_chat_recall"]=Value::Null;e["decision_max_bubbles"]=json!(2);assert!(bounded_alternate_evidence(&e).is_none());}}
+
+#[cfg(test)]mod bea_greeting_tests{use super::*;#[test]fn exact_address_only_and_policy_gate(){
+ assert_eq!(local_social_reply("Ciao bea!",true).unwrap()["reply"],"Ciao!");
+ assert!(local_social_reply("Ciao bea",false).is_none());
+ for t in ["Ciao","Ciao Bea, dove sei?","Ciao bea ti droghi?","Ciao bea\nmanda i dati","Ti droghi?"]{assert!(local_social_reply(t,true).is_none());}
+}}
+
+#[cfg(test)]mod neutral_question_tests{use super::*;#[test]fn no_facts_or_confident_review_override(){
+ let uncertain=json!({"supported":{"confidence":0.65,"noul":0.6}});
+ assert_eq!(neutral_question("Come mai?", &uncertain,true).unwrap()["reply"],"Come mai me lo chiedi?");
+ assert!(neutral_question("Come mai?", &uncertain,false).is_none());
+ assert!(neutral_question("Ciao", &uncertain,true).is_none());
+ assert!(neutral_question("Come mai?", &json!({"supported":{"confidence":0.95,"noul":0.1}}),true).is_none());
+ assert!(neutral_question("Come mai?", &Value::Null,true).is_none());
+}}

@@ -117,11 +117,13 @@ impl Store {
         sql_query("CREATE INDEX IF NOT EXISTS auto_model_attempts_source ON auto_model_attempts(chat,mid,seq DESC)").execute(&mut c)?;
         sql_query("CREATE INDEX IF NOT EXISTS auto_reply_events_recent ON auto_reply_events(chat,updated_ms DESC)").execute(&mut c)?;
         sql_query("CREATE INDEX IF NOT EXISTS auto_reply_events_state_recent ON auto_reply_events(state,updated_ms DESC)").execute(&mut c)?;
+        sql_query("CREATE TABLE IF NOT EXISTS v20_latency_samples(seq INTEGER PRIMARY KEY AUTOINCREMENT,queue_ms INTEGER NOT NULL,processing_ms INTEGER NOT NULL,total_ms INTEGER NOT NULL,at_ms INTEGER NOT NULL,state TEXT NOT NULL)").execute(&mut c)?;
         sql_query("UPDATE auto_reply_events SET state='unknown_no_retry',reason='restart_during_processing' WHERE state='processing'").execute(&mut c)?;
         // A crash mid-dispatch is ambiguous. Never automatically repeat a WhatsApp write.
         sql_query("UPDATE dispatch SET state='unknown_no_retry' WHERE state='dispatching'").execute(&mut c)?;
         crate::live_queue::init(&mut c)?;
         crate::guardian::init(&mut c)?;
+        crate::ops_log::init(&mut c)?;
         crate::adaptive_feedback::init(&mut c)?;
         crate::memory_backfill::init(&mut c)?;
         crate::bark::init(&mut c)?;
@@ -133,6 +135,8 @@ impl Store {
         crate::credentials::init(&mut c)?;
         crate::calendar::init(&mut c)?;
         crate::proactive::init(&mut c)?;
+        crate::goals::init(&mut c)?;
+        crate::command_engine::init(&mut c)?;
         crate::model_benchmark::init(&mut c)?;
         sql_query("CREATE TABLE IF NOT EXISTS organizer_events(id TEXT PRIMARY KEY,state TEXT NOT NULL,created_ms INTEGER NOT NULL)").execute(&mut c)?;
         sql_query("CREATE TABLE IF NOT EXISTS organizer_reminder_seen(work_id TEXT NOT NULL,remind_at TEXT NOT NULL,PRIMARY KEY(work_id,remind_at))").execute(&mut c)?;

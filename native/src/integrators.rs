@@ -104,6 +104,20 @@ fn ids(dir:&Path)->Result<Vec<String>>{
     }
     ids.sort();Ok(ids)
 }
+// Guardian reads and validates the registry; malformed entries stay fail-closed.
+// Expired tokens cannot be used even before this maintenance cycle.
+pub(crate) fn guardian_health(root:&Path,now:i64)->Result<Value>{
+    let configured=std::env::var("V15_REST_INTEGRATORS").as_deref()==Ok("1");
+    let dir=match private_directory(root,false){Ok(d)=>d,Err(e) if !configured&&!root.join("rest-integrators").exists()=>return Ok(json!({"configured":false,"valid":0,"expired":0,"revoked":0,"invalid":0})),Err(e)=>return Err(e)};
+    let(mut valid,mut expired,mut revoked,mut invalid)=(0,0,0,0);
+    for id in ids(&dir)?{match read_record(&dir,&id){
+        Ok(r) if !r.enabled=>revoked+=1,
+        Ok(r) if r.expires_unix.is_some_and(|t|t<=now)=>expired+=1,
+        Ok(r) if valid_record(&r,now)&&(!r.scopes.iter().any(|scope|scope.starts_with("messages:")||scope.starts_with("media:"))||!r.chats.is_empty())=>valid+=1,
+        _=>invalid+=1,
+    }}
+    Ok(json!({"configured":configured,"valid":valid,"expired":expired,"revoked":revoked,"invalid":invalid,"secrets_returned":false}))
+}
 pub(crate) fn admin(root:&Path,a:&Value,now:i64)->Result<Value>{
     use anyhow::Context;
     let action=a["action"].as_str().context("missing integration action")?;

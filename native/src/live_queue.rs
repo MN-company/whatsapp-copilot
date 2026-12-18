@@ -36,13 +36,42 @@ pub fn init(c:&mut SqliteConnection)->Result<()>{
     sql_query("CREATE TABLE IF NOT EXISTS live_jobs(chat TEXT NOT NULL,id TEXT NOT NULL,timestamp_ms INTEGER NOT NULL,queued_ms INTEGER NOT NULL,state TEXT NOT NULL DEFAULT 'queued',PRIMARY KEY(chat,id))").execute(c)?;
     sql_query("CREATE INDEX IF NOT EXISTS live_jobs_state ON live_jobs(state,queued_ms,chat)").execute(c)?;
     sql_query("CREATE INDEX IF NOT EXISTS live_jobs_chat ON live_jobs(chat,state,timestamp_ms,queued_ms)").execute(c)?;
+    sql_query("CREATE INDEX IF NOT EXISTS v20_live_jobs_expiry ON live_jobs(timestamp_ms) WHERE state='queued'").execute(c)?;
     sql_query("CREATE TABLE IF NOT EXISTS live_group_targets(chat TEXT NOT NULL,id TEXT NOT NULL,timestamp_ms INTEGER NOT NULL,PRIMARY KEY(chat,id))").execute(c)?;
     c.transaction::<(),anyhow::Error,_>(|c|{
         sql_query("INSERT OR IGNORE INTO auto_reply_events(chat,message_id,state,reply,remote,reason,created_ms,updated_ms) SELECT chat,id,'unknown_no_retry','','','restart_after_claim',queued_ms,? FROM live_jobs WHERE state='claimed'").bind::<BigInt,_>(now()).execute(c)?;
         sql_query("DELETE FROM live_jobs WHERE state='claimed'").execute(c)?;Ok(())
     })
 }
+fn cleanup_queued(c:&mut SqliteConnection,t:i64)->Result<(usize,usize,usize)>{
+            // Coalesce only provably older expired inputs, retaining the newest
+            // unresolved input per chat as an actual expiry even if disconnected.
+            // Do not guess same-timestamp ordering without persisted message evidence.
+            let superseded=sql_query("INSERT OR IGNORE INTO auto_reply_events(chat,message_id,state,reply,remote,reason,created_ms,updated_ms) SELECT j.chat,j.id,'superseded','','','coalesced_newer_input',j.queued_ms,? FROM live_jobs j WHERE j.state='queued' AND j.timestamp_ms<=? AND EXISTS(SELECT 1 FROM live_jobs k WHERE k.chat=j.chat AND k.state='queued' AND k.timestamp_ms>j.timestamp_ms)").bind::<BigInt,_>(t).bind::<BigInt,_>(t-FRESH_MS).execute(c)?;
+            sql_query("DELETE FROM live_jobs WHERE state='queued' AND timestamp_ms<=? AND EXISTS(SELECT 1 FROM auto_reply_events e WHERE e.chat=live_jobs.chat AND e.message_id=live_jobs.id AND e.state='superseded' AND e.reason='coalesced_newer_input')").bind::<BigInt,_>(t-FRESH_MS).execute(c)?;
+            // A confirmed outgoing message after the input means the latest target
+            // has changed. A read receipt or mere typing is NOT a reply.
+            let handled=sql_query("INSERT OR IGNORE INTO auto_reply_events(chat,message_id,state,reply,remote,reason,created_ms,updated_ms) SELECT j.chat,j.id,'handled_outgoing','','','newer_message_or_owner_reply',j.queued_ms,? FROM live_jobs j WHERE j.state='queued' AND j.timestamp_ms<=? AND EXISTS(SELECT 1 FROM messages m WHERE m.chat=j.chat AND m.own=1 AND (CASE WHEN CAST(m.timestamp AS INTEGER)<100000000000 THEN CAST(m.timestamp AS INTEGER)*1000 ELSE CAST(m.timestamp AS INTEGER) END)>j.timestamp_ms AND (CASE WHEN CAST(m.timestamp AS INTEGER)<100000000000 THEN CAST(m.timestamp AS INTEGER)*1000 ELSE CAST(m.timestamp AS INTEGER) END)<=? AND NOT EXISTS(SELECT 1 FROM dispatch d WHERE d.remote_id=m.id AND d.request_id LIKE 'auto-%') AND NOT EXISTS(SELECT 1 FROM auto_reply_events e WHERE e.chat=j.chat AND e.remote=m.id AND e.remote<>''))").bind::<BigInt,_>(t).bind::<BigInt,_>(t-FRESH_MS).bind::<BigInt,_>(t).execute(c)?;
+            sql_query("DELETE FROM live_jobs WHERE state='queued' AND timestamp_ms<=? AND EXISTS(SELECT 1 FROM auto_reply_events e WHERE e.chat=live_jobs.chat AND e.message_id=live_jobs.id AND e.state='handled_outgoing' AND e.reason='newer_message_or_owner_reply')").bind::<BigInt,_>(t-FRESH_MS).execute(c)?;
+            let expired=sql_query("INSERT OR IGNORE INTO auto_reply_events(chat,message_id,state,reply,remote,reason,created_ms,updated_ms) SELECT chat,id,'expired','','','expired_in_queue',queued_ms,? FROM live_jobs WHERE state='queued' AND timestamp_ms<=?").bind::<BigInt,_>(t).bind::<BigInt,_>(t-FRESH_MS).execute(c)?;
+            sql_query("DELETE FROM live_jobs WHERE state='queued' AND timestamp_ms<=?").bind::<BigInt,_>(t-FRESH_MS).execute(c)?;
+    Ok((expired,superseded,handled))
+}
 impl Store{
+    // Guardian performs only the existing safe cleanup, not queue claiming.
+    pub(crate) fn guardian_reconcile_queue(&self)->Result<Value>{
+        let mut c=self.0.lock().map_err(|_|anyhow::anyhow!("store unavailable"))?;
+        let t=now();
+        let result=c.transaction::<_,anyhow::Error,_>(|c|{
+            let (expired,superseded,handled)=cleanup_queued(c,t)?;
+            let details=json!({"expired":expired,"superseded":superseded,"handled_by_outgoing":handled,"claimed":0});
+            crate::guardian::record_repair(c,"live_queue_cleanup",expired+superseded+handled,&details,t)?;
+            Ok(details)
+        })?;
+        drop(c);
+        if ["expired","superseded","handled_by_outgoing"].iter().any(|k|result[*k].as_u64().unwrap_or(0)>0){crate::events::publish("decisions");}
+        Ok(result)
+    }
     pub fn observe_owner_activity(&self,chat:&str,id:&str,stamp:i64)->Result<()>{
         let t=now();
         if !(crate::autopilot::private_chat(chat)||crate::autopilot::group_chat(chat))||id.is_empty()||stamp<t-OWNER_QUIET_MS||stamp>t+5000{return Ok(())}
@@ -91,21 +120,27 @@ impl Store{
         Ok(queued)
     }
     pub fn queue_claim(&self,active:&HashSet<String>,limit:usize,ready:bool)->Result<Vec<Job>>{
-        {let mut r=self.read()?;if sql_query("SELECT COUNT(*) AS n FROM live_jobs WHERE state='queued'").get_result::<Count>(&mut *r)?.n==0{return Ok(vec![])}}
+        // Read-only admission: no write transaction while idle, disconnected,
+        // waiting for quiet time, or all eligible chats are owner-held.
+        // Expiry always proceeds independently of provider capacity.
+        {
+            let mut r=self.read()?;let t=now();
+            let expired=sql_query("SELECT EXISTS(SELECT 1 FROM live_jobs INDEXED BY v20_live_jobs_expiry WHERE state='queued' AND timestamp_ms<=?) AS n").bind::<BigInt,_>(t-FRESH_MS).get_result::<Count>(&mut *r)?.n!=0;
+            if !expired{
+                if !ready||limit==0{return Ok(vec![])}
+                #[derive(QueryableByName)]struct Candidate{#[diesel(sql_type=Text)]chat:String}
+                let rows=sql_query("SELECT j.chat FROM live_jobs j WHERE j.state='queued' GROUP BY j.chat HAVING MAX(j.queued_ms)<=? AND NOT EXISTS(SELECT 1 FROM live_jobs k WHERE k.chat=j.chat AND k.state='claimed')").bind::<BigInt,_>(t-if adaptive_enabled(){5000}else{DEBOUNCE_MS}).load::<Candidate>(&mut *r)?;
+                let mut possible=false;
+                for row in rows{if !active.contains(&row.chat)&&owner_hold_until(&mut *r,&row.chat,t)?<=t{possible=true;break}}
+                if !possible{return Ok(vec![])}
+            }
+        }
+        // All positive admission observations are rechecked under the writer;
+        // the read-only fast path can delay a claim, never authorize one.
         let mut c=self.0.lock().map_err(|_|anyhow::anyhow!("store unavailable"))?;
         let (rows,changed)=c.transaction::<(Vec<Job>,bool),anyhow::Error,_>(|c|{
             let t=now();
-            // Coalesce only provably older expired inputs, retaining the newest
-            // unresolved input per chat as an actual expiry even if disconnected.
-            // Do not guess same-timestamp ordering without persisted message evidence.
-            let superseded=sql_query("INSERT OR IGNORE INTO auto_reply_events(chat,message_id,state,reply,remote,reason,created_ms,updated_ms) SELECT j.chat,j.id,'superseded','','','coalesced_newer_input',j.queued_ms,? FROM live_jobs j WHERE j.state='queued' AND j.timestamp_ms<=? AND EXISTS(SELECT 1 FROM live_jobs k WHERE k.chat=j.chat AND k.state='queued' AND k.timestamp_ms>j.timestamp_ms)").bind::<BigInt,_>(t).bind::<BigInt,_>(t-FRESH_MS).execute(c)?;
-            sql_query("DELETE FROM live_jobs WHERE state='queued' AND timestamp_ms<=? AND EXISTS(SELECT 1 FROM auto_reply_events e WHERE e.chat=live_jobs.chat AND e.message_id=live_jobs.id AND e.state='superseded' AND e.reason='coalesced_newer_input')").bind::<BigInt,_>(t-FRESH_MS).execute(c)?;
-            // A confirmed outgoing message after the input means the latest target
-            // has changed. A read receipt or mere typing is NOT a reply.
-            let handled=sql_query("INSERT OR IGNORE INTO auto_reply_events(chat,message_id,state,reply,remote,reason,created_ms,updated_ms) SELECT j.chat,j.id,'handled_outgoing','','','newer_message_or_owner_reply',j.queued_ms,? FROM live_jobs j WHERE j.state='queued' AND j.timestamp_ms<=? AND EXISTS(SELECT 1 FROM messages m WHERE m.chat=j.chat AND m.own=1 AND (CASE WHEN CAST(m.timestamp AS INTEGER)<100000000000 THEN CAST(m.timestamp AS INTEGER)*1000 ELSE CAST(m.timestamp AS INTEGER) END)>j.timestamp_ms AND (CASE WHEN CAST(m.timestamp AS INTEGER)<100000000000 THEN CAST(m.timestamp AS INTEGER)*1000 ELSE CAST(m.timestamp AS INTEGER) END)<=? AND NOT EXISTS(SELECT 1 FROM dispatch d WHERE d.remote_id=m.id AND d.request_id LIKE 'auto-%') AND NOT EXISTS(SELECT 1 FROM auto_reply_events e WHERE e.chat=j.chat AND e.remote=m.id AND e.remote<>''))").bind::<BigInt,_>(t).bind::<BigInt,_>(t-FRESH_MS).bind::<BigInt,_>(t).execute(c)?;
-            sql_query("DELETE FROM live_jobs WHERE state='queued' AND timestamp_ms<=? AND EXISTS(SELECT 1 FROM auto_reply_events e WHERE e.chat=live_jobs.chat AND e.message_id=live_jobs.id AND e.state='handled_outgoing' AND e.reason='newer_message_or_owner_reply')").bind::<BigInt,_>(t-FRESH_MS).execute(c)?;
-            let expired=sql_query("INSERT OR IGNORE INTO auto_reply_events(chat,message_id,state,reply,remote,reason,created_ms,updated_ms) SELECT chat,id,'expired','','','expired_in_queue',queued_ms,? FROM live_jobs WHERE state='queued' AND timestamp_ms<=?").bind::<BigInt,_>(t).bind::<BigInt,_>(t-FRESH_MS).execute(c)?;
-            sql_query("DELETE FROM live_jobs WHERE state='queued' AND timestamp_ms<=?").bind::<BigInt,_>(t-FRESH_MS).execute(c)?;
+            let (expired,superseded,handled)=cleanup_queued(c,t)?;
             if !ready||limit==0{return Ok((vec![],expired>0||superseded>0||handled>0))}
             // Latest per chat after quiet window. Never discard work from a different chat.
             let rows=sql_query("SELECT j.chat,j.id,j.timestamp_ms,j.queued_ms FROM live_jobs j WHERE j.state='queued' AND NOT EXISTS(SELECT 1 FROM live_jobs claimed WHERE claimed.chat=j.chat AND claimed.state='claimed') AND NOT EXISTS(SELECT 1 FROM live_jobs k WHERE k.chat=j.chat AND k.state='queued' AND (k.timestamp_ms>j.timestamp_ms OR (k.timestamp_ms=j.timestamp_ms AND (COALESCE((SELECT rowid FROM messages WHERE chat=k.chat AND id=k.id),0)>COALESCE((SELECT rowid FROM messages WHERE chat=j.chat AND id=j.id),0) OR (COALESCE((SELECT rowid FROM messages WHERE chat=k.chat AND id=k.id),0)=COALESCE((SELECT rowid FROM messages WHERE chat=j.chat AND id=j.id),0) AND (k.queued_ms>j.queued_ms OR (k.queued_ms=j.queued_ms AND k.id>j.id))))))) AND (SELECT MAX(k.queued_ms) FROM live_jobs k WHERE k.chat=j.chat AND k.state='queued')<=? ORDER BY j.timestamp_ms,j.queued_ms,j.chat LIMIT 2048").bind::<BigInt,_>(t-if adaptive_enabled(){5000}else{DEBOUNCE_MS}).load::<Entry>(c)?;
@@ -460,3 +495,35 @@ impl Store{
  }
 }
 #[cfg(test)]mod explicit_hold_tests{use super::*;#[test]fn explicit_hold_exact_chat_expiry_and_clear(){let st=Store::open(std::path::Path::new(":memory:")).unwrap();let chat="123@lid";let t=now();st.command_hold(chat,t+60000).unwrap();assert_eq!(st.owner_hold(chat).unwrap(),t+60000);assert_eq!(st.owner_hold("456@lid").unwrap(),0);{let mut c=st.0.lock().unwrap();assert_eq!(owner_hold_until(&mut c,chat,t+60001).unwrap(),0);}st.command_hold(chat,0).unwrap();assert_eq!(st.owner_hold(chat).unwrap(),0);}}
+
+#[cfg(test)]mod guardian_queue_repair_tests{
+    use super::*;
+    #[test]fn cleanup_never_claims_fresh_jobs_or_replays_claimed_jobs(){
+        let st=Store::open(std::path::Path::new(":memory:")).unwrap();
+        let t=now();
+        {let mut c=st.0.lock().unwrap();
+        for (chat,id,stamp,state) in [("111@lid","expired",t-FRESH_MS-1000,"queued"),("222@lid","fresh",t-1000,"queued"),("333@lid","claimed",t-FRESH_MS-1000,"claimed")]{
+            sql_query("INSERT INTO live_jobs(chat,id,timestamp_ms,queued_ms,state) VALUES(?,?,?,?,?)").bind::<Text,_>(chat).bind::<Text,_>(id).bind::<BigInt,_>(stamp).bind::<BigInt,_>(stamp).bind::<Text,_>(state).execute(&mut *c).unwrap();
+        }}
+        assert_eq!(st.guardian_reconcile_queue().unwrap()["expired"],1);
+        assert_eq!(st.guardian_reconcile_queue().unwrap()["expired"],0);
+        let q=st.queue_status().unwrap();assert_eq!(q["pending"],1);assert_eq!(q["claimed"],1);
+        let journal=crate::guardian::journal_status(&st).unwrap();
+        assert_eq!(journal["recent_repairs"].as_array().unwrap().len(),1);
+        assert_eq!(journal["recent_repairs"][0]["kind"],"live_queue_cleanup");
+    }
+}
+
+#[cfg(test)]mod v20_poll_tests{use super::*;
+ #[test]fn idle_or_blocked_poll_never_claims_but_expiry_still_runs(){
+  let st=Store::open(std::path::Path::new(":memory:")).unwrap();
+  let t=now();
+  let j=Job{chat:"111@lid".into(),id:"poll-fixture".into(),timestamp_ms:t};
+  assert!(st.enqueue_live(&j).unwrap());
+  assert!(st.queue_claim(&HashSet::new(),1,true).unwrap().is_empty());
+  assert!(st.queue_claim(&HashSet::new(),0,false).unwrap().is_empty());
+  {let mut c=st.0.lock().unwrap();sql_query("UPDATE live_jobs SET timestamp_ms=?,queued_ms=? WHERE id='poll-fixture'").bind::<BigInt,_>(t-FRESH_MS-1).bind::<BigInt,_>(t-FRESH_MS-1).execute(&mut *c).unwrap();}
+  assert!(st.queue_claim(&HashSet::new(),0,false).unwrap().is_empty());
+  assert_eq!(st.queue_status().unwrap()["pending"],0);
+ }
+}

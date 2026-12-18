@@ -30,12 +30,24 @@ fn snapshot_fresh(v:&Value,now:chrono::DateTime<chrono::Utc>)->bool{
         v["created_at"].as_str().and_then(|t|chrono::DateTime::parse_from_rfc3339(t).ok())
         .is_some_and(|t|{let age=now.signed_duration_since(t.with_timezone(&chrono::Utc)).num_seconds();(0..SNAPSHOT_MAX_AGE_SECS).contains(&age)})
 }
-const EXTERNAL_INTERVAL_SECS:i64=21600;
-fn external_remaining(v:&Value,now:chrono::DateTime<chrono::Utc>)->Option<u64>{
+const EXTERNAL_INTERVAL_SECS:i64=7200;
+ // Two-hour off-volume recovery point by default. Allow an operator to choose
+ // 1–6 hours without weakening the verification or alternating-slot protocol.
+fn external_interval_secs()->i64{
+ std::env::var("V20_EXTERNAL_BACKUP_INTERVAL_SECS").ok().and_then(|v|v.parse::<i64>().ok()).filter(|n|(3600..=21600).contains(n)).unwrap_or(EXTERNAL_INTERVAL_SECS)
+}
+fn external_remaining(v:&Value,now:chrono::DateTime<chrono::Utc>)->Option<u64>{external_remaining_with_interval(v,now,external_interval_secs())}
+fn external_remaining_with_interval(v:&Value,now:chrono::DateTime<chrono::Utc>,interval:i64)->Option<u64>{
     if v["off_volume"]!=true||v["external_restore_tested"]!=true||v["external_active_key_verified"]!=true{return None}
     let created=chrono::DateTime::parse_from_rfc3339(v["external_created_at"].as_str()?).ok()?;
     let age=now.signed_duration_since(created.with_timezone(&chrono::Utc)).num_seconds();
-    (0..EXTERNAL_INTERVAL_SECS).contains(&age).then(||(EXTERNAL_INTERVAL_SECS-age) as u64)
+    (0..interval).contains(&age).then(||(interval-age) as u64)
+}
+pub(crate) fn external_health(root:&Path,now:chrono::DateTime<chrono::Utc>)->Value{
+    let mut v=json!({});crate::external_backup::decorate(root,&mut v);
+    let age=v["external_created_at"].as_str().and_then(|s|chrono::DateTime::parse_from_rfc3339(s).ok()).map(|t|now.signed_duration_since(t.with_timezone(&chrono::Utc)).num_seconds());
+    let remaining=external_remaining(&v,now);
+    json!({"state":if v["external_configured"]!=true{"not_configured"}else if remaining.is_some(){"fresh"}else{"stale_or_unverified"},"age_seconds":age,"target_seconds":external_interval_secs(),"remaining_seconds":remaining,"local_proof_only":true})
 }
 pub async fn scheduled(root:std::path::PathBuf,guardian:std::sync::Arc<crate::guardian::Guardian>){
     use crate::guardian::Outcome;
@@ -65,7 +77,8 @@ pub async fn scheduled(root:std::path::PathBuf,guardian:std::sync::Arc<crate::gu
             } else {
                 Outcome::Failed
             };
-            let retry=guardian.finish_with_delay("backup_external",outcome,remaining);
+            let next_check=if outcome==Outcome::Healthy{Some(remaining.unwrap_or(external_interval_secs() as u64))}else{None};
+            let retry=guardian.finish_with_delay("backup_external",outcome,next_check);
             next_external=Instant::now()+if !local_ok{delay}else{retry};
         }
         let external_delay=next_external.saturating_duration_since(Instant::now());
@@ -147,7 +160,7 @@ pub fn status(root:&Path)->Result<Value>{
  assert!(!snapshot_fresh(&json!({"verified_copy_present":false,"application_restore_tested":true,"created_at":now.to_rfc3339()}),now));
 }}
 
-#[cfg(test)]mod external_schedule_tests{use super::*;#[test]fn restart_respects_verified_six_hour_window(){let now=chrono::Utc::now();let v=json!({"off_volume":true,"external_restore_tested":true,"external_active_key_verified":true,"external_created_at":(now-chrono::Duration::hours(5)).to_rfc3339()});assert_eq!(external_remaining(&v,now),Some(3600));assert_eq!(external_remaining(&v,now+chrono::Duration::hours(1)),None);let mut bad=v;bad["external_active_key_verified"]=json!(false);assert_eq!(external_remaining(&bad,now),None);}}
+#[cfg(test)]mod external_schedule_tests{use super::*;#[test]fn restart_respects_verified_configured_window(){let now=chrono::Utc::now();let v=json!({"off_volume":true,"external_restore_tested":true,"external_active_key_verified":true,"external_created_at":(now-chrono::Duration::hours(5)).to_rfc3339()});assert_eq!(external_remaining_with_interval(&v,now,21600),Some(3600));assert_eq!(external_remaining_with_interval(&v,now+chrono::Duration::hours(1),21600),None);let mut bad=v;bad["external_active_key_verified"]=json!(false);assert_eq!(external_remaining_with_interval(&bad,now,21600),None);}}
 
 #[cfg(test)]
 mod manifest_regression_tests{
@@ -200,3 +213,10 @@ mod manifest_input_tests{
         assert!(status(root.path()).is_err());
     }
 }
+
+#[cfg(test)]mod two_hour_backup_tests{use super::*;#[test]fn a_five_hour_old_copy_is_due(){
+ let now=chrono::Utc::now();let v=json!({"off_volume":true,"external_restore_tested":true,"external_active_key_verified":true,"external_created_at":(now-chrono::Duration::hours(5)).to_rfc3339()});
+ assert_eq!(external_remaining_with_interval(&v,now,7200),None);
+ let fresh=json!({"off_volume":true,"external_restore_tested":true,"external_active_key_verified":true,"external_created_at":(now-chrono::Duration::minutes(30)).to_rfc3339()});
+ assert_eq!(external_remaining_with_interval(&fresh,now,7200),Some(5400));
+}}

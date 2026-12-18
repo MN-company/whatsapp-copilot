@@ -3,10 +3,10 @@ use diesel::SqliteConnection;
 use serde_json::{Value,json};
 use std::sync::{Mutex,MutexGuard,atomic::{AtomicU64,AtomicUsize,Ordering}};
 use std::{ops::{Deref,DerefMut},time::Instant};
-const LIMITS:[u64;13]=[50,100,250,500,1000,2500,5000,10000,25000,50000,100000,500000,2_000_000];
-pub struct Histogram{buckets:[AtomicU64;14],count:AtomicU64,sum:AtomicU64,max:AtomicU64}
+const LIMITS:[u64;22]=[50,100,250,500,1000,2500,5000,10000,25000,50000,100000,500000,2_000_000,5_000_000,10_000_000,15_000_000,20_000_000,30_000_000,45_000_000,60_000_000,90_000_000,120_000_000];
+pub struct Histogram{buckets:[AtomicU64;23],count:AtomicU64,sum:AtomicU64,max:AtomicU64}
 impl Histogram{
-    pub const fn new()->Self{Self{buckets:[const{AtomicU64::new(0)};14],count:AtomicU64::new(0),sum:AtomicU64::new(0),max:AtomicU64::new(0)}}
+    pub const fn new()->Self{Self{buckets:[const{AtomicU64::new(0)};23],count:AtomicU64::new(0),sum:AtomicU64::new(0),max:AtomicU64::new(0)}}
     pub fn observe(&self,t:Instant){self.observe_us(t.elapsed().as_micros().min(u64::MAX as u128) as u64)}
     pub(crate) fn observe_us(&self,us:u64){let i=LIMITS.iter().position(|v|us<=*v).unwrap_or(LIMITS.len());self.buckets[i].fetch_add(1,Ordering::Relaxed);self.sum.fetch_add(us,Ordering::Relaxed);self.max.fetch_max(us,Ordering::Relaxed);self.count.fetch_add(1,Ordering::Relaxed);}
     pub fn value(&self)->Value{
@@ -23,6 +23,11 @@ pub static DASHBOARD:Histogram=Histogram::new();
 pub static MCP:Histogram=Histogram::new();
 pub static QUEUE_DELAY:Histogram=Histogram::new();
 pub static RESOLVER:Histogram=Histogram::new();
+pub static AUTOPILOT_PROCESS:Histogram=Histogram::new();
+pub static AUTOPILOT_INFERENCE:Histogram=Histogram::new();
+pub static AUTOPILOT_RECALL:Histogram=Histogram::new();
+pub static GOAL_CALENDAR:Histogram=Histogram::new();
+pub static GOAL_GROUP_METADATA:Histogram=Histogram::new();
 pub struct Measure(&'static Histogram,Instant);
 impl Measure{pub fn new(h:&'static Histogram)->Self{Self(h,Instant::now())}}
 impl Drop for Measure{fn drop(&mut self){self.0.observe(self.1)}}
@@ -41,5 +46,5 @@ impl ReadPool{
     pub fn lock<'a>(&'a self,fallback:&'a TrackedConnection)->anyhow::Result<TrackedGuard<'a>>{if self.readers.is_empty(){return fallback.lock()}let i=self.next.fetch_add(1,Ordering::Relaxed)%self.readers.len();self.readers[i].lock()}
     pub fn size(&self)->usize{self.readers.len()}
 }
-pub fn status()->Value{json!({"sqlite_writer_wait":WRITE_WAIT.value(),"sqlite_writer_hold":WRITE_HOLD.value(),"sqlite_reader_wait":READ_WAIT.value(),"sqlite_reader_hold":READ_HOLD.value(),"dashboard":DASHBOARD.value(),"mcp":MCP.value(),"queue_delay":QUEUE_DELAY.value(),"resolve_contact":RESOLVER.value()})}
+pub fn status()->Value{json!({"sqlite_writer_wait":WRITE_WAIT.value(),"sqlite_writer_hold":WRITE_HOLD.value(),"sqlite_reader_wait":READ_WAIT.value(),"sqlite_reader_hold":READ_HOLD.value(),"dashboard":DASHBOARD.value(),"mcp":MCP.value(),"queue_delay":QUEUE_DELAY.value(),"resolve_contact":RESOLVER.value(),"autopilot_process":AUTOPILOT_PROCESS.value(),"autopilot_inference":AUTOPILOT_INFERENCE.value(),"autopilot_recall":AUTOPILOT_RECALL.value(),"goal_calendar_read":GOAL_CALENDAR.value(),"goal_group_metadata":GOAL_GROUP_METADATA.value()})}
 #[cfg(test)]mod tests{use super::*;#[test]fn histogram_reports_bounded_percentiles(){let h=Histogram::new();assert!(h.value()["p95_us_upper"].is_null());for _ in 0..95{h.observe_us(100)}for _ in 0..5{h.observe_us(1000)}assert_eq!(h.value()["samples"],100);assert_eq!(h.value()["p95_us_upper"],100);assert_eq!(h.value()["max_us"],1000);}}

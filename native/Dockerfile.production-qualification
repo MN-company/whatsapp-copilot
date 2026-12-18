@@ -1,0 +1,84 @@
+# syntax=docker/dockerfile:1
+# Compile and test only; never start the WhatsApp session or mount production data.
+FROM ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f AS source_scan
+COPY . /snapshot
+RUN gitleaks dir --redact=100 --no-banner /snapshot && printf '%s\n' 'Gitleaks source snapshot scan passed' >/source-gate
+FROM aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 AS dependency_scan
+COPY native/Cargo.lock /scan-src/native/Cargo.lock
+COPY sdk/rust/Cargo.lock /scan-src/sdk/rust/Cargo.lock
+RUN trivy fs --scanners vuln --pkg-types library --severity HIGH,CRITICAL --exit-code 0 --no-progress /scan-src && \
+    trivy fs --scanners vuln --pkg-types library --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --no-progress /scan-src && \
+    printf '%s\n' 'No fixable HIGH/CRITICAL findings in scanned Rust lockfiles' >/dependency-gate
+# Frontend/SDK contracts are independently cacheable. No Rust toolchain needed.
+FROM node:22-bookworm-slim AS contracts
+RUN apt-get update && apt-get install -y --no-install-recommends python3 ca-certificates && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY native/mcp-catalog.json ./native/mcp-catalog.json
+COPY sdk/javascript/ ./sdk/javascript/
+COPY sdk/python/ ./sdk/python/
+COPY dashboard/ ./dashboard/
+COPY scripts/qualify_v15_api.sh scripts/manage_integrators.py scripts/setup_v15.py scripts/benchmark_v17_decisions.py scripts/benchmark_v20_planner.py scripts/v18_backup_pull.py ./scripts/
+COPY tests/test_integrators.py tests/test_v15_selfhost.py tests/test_v18_backup_pull.py ./tests/
+RUN bash scripts/qualify_v15_api.sh contracts && printf '%s\n' 'Contract qualification passed' >/contracts-gate
+
+# Rust layers depend on executable source and embedded assets, not dashboard changes,
+# documentation or scanner output. All existing Cargo gates remain mandatory.
+FROM rust:1.100.0-bookworm AS synthetic
+RUN apt-get update && apt-get install -y --no-install-recommends libopus-dev libssl-dev libsqlite3-dev pkg-config cmake clang python3 ca-certificates curl && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY native/Cargo.toml native/Cargo.lock native/mcp-catalog.json native/compat-catalog-names.json native/migration-ledger.json native/openapi-v1.json ./native/
+COPY native/src/ ./native/src/
+COPY native/operator/ ./native/operator/
+COPY native/profiles/ ./native/profiles/
+COPY sdk/rust/ ./sdk/rust/
+COPY scripts/qualify_v15_api.sh ./scripts/
+RUN --mount=type=cache,id=bea-v20-public-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=bea-v20-public-cargo-git,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=bea-v20-public-native-target,target=/src/native/target,sharing=locked \
+    --mount=type=cache,id=bea-v20-public-sdk-target,target=/src/sdk/rust/target,sharing=locked \
+    find native/src sdk/rust/src -type f -exec touch {} + && bash scripts/qualify_v15_api.sh native && printf '%s\n' 'Native qualification passed' >/synthetic-gate
+
+# Reuse the already-tested toolchain and source; no concurrent Rust compilation stages.
+FROM synthetic AS build
+WORKDIR /src/native
+ENV CARGO_TARGET_DIR=/src/native/target CARGO_BUILD_JOBS=2 CARGO_TERM_COLOR=never CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_RELEASE_DEBUG=0
+RUN --mount=type=cache,id=bea-v20-public-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=bea-v20-public-cargo-git,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=bea-v20-public-native-target,target=/src/native/target,sharing=locked \
+    set -eu; stage=release_binary; trap 'rc=$?; echo "BEA_BUILD stage=$stage exit=$rc"; exit "$rc"' EXIT; \
+    echo "BEA_BUILD stage=$stage"; cargo build --locked --release; \
+    stage=document_sandbox; /src/native/target/release/wacopilot-native document-sandbox-test; \
+    stage=document_qualification; /src/native/target/release/wacopilot-native document-qualification-test; \
+    stage=install; install -D -m 0755 /src/native/target/release/wacopilot-native /out/wacopilot-native; stage=complete
+
+FROM debian:trixie-slim AS runtime
+RUN apt-get update && apt-get upgrade -y --no-install-recommends && apt-get install -y --no-install-recommends ca-certificates gosu ffmpeg libopus0 libssl3t64 && rm -rf /var/lib/apt/lists/* && useradd -u 10001 -U -M copilot && install -d -o copilot -g copilot -m 0700 /data/v12
+COPY --from=build /out/wacopilot-native /usr/local/bin/wacopilot-native
+COPY native/entrypoint.sh /usr/local/bin/native-entrypoint
+RUN chmod 0755 /usr/local/bin/native-entrypoint
+# Exercise exact runtime libraries as unprivileged user. Railway does not support RUN --network=none; fixtures are local, document sandbox blocks network.
+RUN echo 'BEA_BUILD stage=runtime_sandbox' && gosu copilot /usr/local/bin/wacopilot-native document-sandbox-test && \
+    gosu copilot /usr/local/bin/wacopilot-native document-qualification-test && \
+    gosu copilot /usr/local/bin/wacopilot-native media-sandbox-test && \
+    gosu copilot /usr/local/bin/wacopilot-native media-qualification-test && \
+    gosu copilot /usr/local/bin/wacopilot-native guardian-qualification-test
+ENV V12_STATE_DIR=/data/v12 V12_ENABLE_WRITES=0 V12_PORT=8092
+EXPOSE 8092
+ENTRYPOINT ["/bin/true"]
+
+# Scan the assembled runtime filesystem (no account volume or credentials).
+FROM aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 AS security_scan
+COPY --from=runtime / /scan-root/
+RUN echo 'BEA_BUILD stage=runtime_security_scan' && trivy rootfs --scanners vuln --pkg-types os --severity HIGH,CRITICAL --exit-code 0 --no-progress /scan-root && \
+    trivy rootfs --scanners vuln --pkg-types os --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --no-progress /scan-root && \
+    printf '%s\n' 'Trivy 0.77.0: no fixable HIGH/CRITICAL OS findings at build time' >/security-gate
+
+FROM runtime AS final
+COPY --from=security_scan /security-gate /usr/local/share/wacopilot/security-gate
+RUN test -s /usr/local/share/wacopilot/security-gate && echo 'BEA_BUILD stage=release_image_complete'
+
+COPY --from=synthetic /synthetic-gate /usr/local/share/wacopilot/synthetic-gate
+COPY --from=source_scan /source-gate /usr/local/share/wacopilot/source-gate
+COPY --from=dependency_scan /dependency-gate /usr/local/share/wacopilot/dependency-gate
+COPY --from=contracts /contracts-gate /usr/local/share/wacopilot/contracts-gate
+RUN test -s /usr/local/share/wacopilot/contracts-gate && test -s /usr/local/share/wacopilot/synthetic-gate && test -s /usr/local/share/wacopilot/source-gate && test -s /usr/local/share/wacopilot/dependency-gate && echo 'BEA_QUALIFICATION stage=production_candidate_complete live_account=false'

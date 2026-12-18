@@ -16,7 +16,7 @@ otel-metrics = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry
 
 [dependencies]
 webauthn-rs = "=0.5.5"
-whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "f326af669b36263a23ecbf682ab64580098b1faa", features = ["voip-mlow", "voip-libopus", "voip-relay-native"] }
+whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "f326af669b36263a23ecbf682ab64580098b1faa", default-features = false, features = ["sqlite-storage-bundled", "tokio-transport", "tokio-native", "ureq-client", "voip-mlow", "voip-libopus", "voip-relay-native"] }
 anyhow = "1"
 axum = "0.8"
 utoipa = "5"
@@ -61,4 +61,5 @@ webauthn-authenticator-rs = { version = "=0.5.5", default-features = false, feat
 lto = "thin"
 codegen-units = 4
 strip = "symbols"
-panic = "abort"
+# Guardian catches panics in repeatable local tasks.
+panic = "unwind"

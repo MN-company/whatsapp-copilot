@@ -18,9 +18,9 @@ let selected, state, generation = 0, currentTab="activity", refreshing=false, re
 let policySnapshot=null;
 function notice(text) { $("notice").hidden = !text; $("notice").textContent = text || ""; }
 function clearSession() {
-  generation++;authenticated=false;resetV18Release();resetV18Projects();resetV18Extensions();resetKnowledge();resetV18Contact();resetV18Costs();resetV18Connections();resetV18Benchmark();resetV18Initiatives();favorites=[];modeDirty=false;
+  generation++;authenticated=false;resetV18Release();resetV18Projects();resetV20Goals();resetV18Extensions();resetKnowledge();resetV18Contact();resetV18Costs();resetV18Connections();resetV18Benchmark();resetV18Initiatives();favorites=[];modeDirty=false;
   stopEvents();resetApiKeys();editingProposal=null;resetVoice();resetWorkEditor();resetBeaTest();$("bea-test-panel").hidden=true;organizerDirty=false;
-  for(const id of ["today-activity","today-review","today-inbox","today-work","today-decisions","today-proposals","today-favorites","today-call-list","today-integrations","today-real-replies","profile-message-list","profile-call-list"])$(id).replaceChildren();
+  for(const id of ["today-activity","today-review","today-inbox","today-work","today-decisions","today-proposals","today-favorites","today-call-list","today-integrations","today-real-replies","profile-message-list","profile-call-list","v20-operations-list"])$(id).replaceChildren();
   document.documentElement.classList.remove("privacy-shield-active"); $("lock-app").hidden=true; selected = state = null; policySnapshot=null;$("policy-fields").disabled=true;forgetOldAccess();
   $("access").value = "";$("login-password").value="";$("current-password").value="";$("new-password").value="";$("confirm-password").value="";$("passkey-current-password").value="";for(const id of ["recovery-code","recovery-password","recovery-confirm"])$(id).value="";clearRecoveryKey();$("recovery-panel").hidden=true;$("recovery-toggle").setAttribute("aria-expanded","false");$("nav-search").hidden=true;$("chat-workspace").classList.remove("chat-open");refreshLoginMode().catch(()=>{});
   for (const id of ["contacts","results","issues","events","history-results","metrics","system-metrics","native-notice-list"]) $(id).replaceChildren();

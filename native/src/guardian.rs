@@ -105,7 +105,16 @@ impl Guardian {
     pub(crate) fn new(recovery_enabled: bool) -> Self {
         let now = Instant::now();
         let workers = [
-            ("runtime", Spec { normal_secs: 30, max_run_secs: 30, local_retry: false }),
+            ("runtime", Spec { normal_secs: 30, max_run_secs: 90, local_retry: false }),
+            ("goal_repair", Spec { normal_secs: 30, max_run_secs: 30, local_retry: true }),
+            ("queue_repair", Spec { normal_secs: 30, max_run_secs: 30, local_retry: true }),
+            ("goal_dispatch", Spec { normal_secs: 15, max_run_secs: 360, local_retry: true }),
+            ("extension_registry", Spec { normal_secs: 60, max_run_secs: 30, local_retry: true }),
+            ("integration_registry", Spec { normal_secs: 60, max_run_secs: 30, local_retry: true }),
+            ("efficiency", Spec { normal_secs: 60, max_run_secs: 30, local_retry: true }),
+            ("operational_log", Spec { normal_secs: 30, max_run_secs: 30, local_retry: true }),
+            ("calendar_adapter_health", Spec { normal_secs: 30, max_run_secs: 10, local_retry: true }),
+            ("external_recovery_point", Spec { normal_secs: 30, max_run_secs: 10, local_retry: true }),
             ("proactive_shadow", Spec { normal_secs: 300, max_run_secs: 60, local_retry: true }),
             ("adaptive_feedback", Spec { normal_secs: 300, max_run_secs: 60, local_retry: true }),
             ("memory_consolidation", Spec { normal_secs: 1800, max_run_secs: 120, local_retry: true }),
@@ -137,11 +146,14 @@ impl Guardian {
         let mut next = 3600;
         if let Ok(mut workers) = self.workers.lock() {
             if let Some(worker) = workers.get_mut(name) {
-                let (delay, candidate) = worker.finish(Instant::now(), outcome, self.recovery_enabled);
+                let was_failed=worker.failures>0;
+                let elapsed=worker.started.map(|t|t.elapsed().as_millis() as u64).unwrap_or(0);
+                let (_delay, _candidate) = worker.finish(Instant::now(), outcome, self.recovery_enabled);
                 if outcome==Outcome::Healthy{if let Some(seconds)=healthy_delay{worker.next_secs=seconds.clamp(if name=="memory_backfill"{1}else{15},worker.spec.normal_secs);}}
                 next = worker.next_secs;
+                if outcome == Outcome::Healthy && was_failed {crate::ops_log::emit("guardian",name,"recovered",1,elapsed);}
                 if outcome == Outcome::Failed {
-                    eprintln!("guardian worker={name} result=failed consecutive={} next_secs={delay} eligible_fast_retry={candidate} recovery_enabled={}", worker.failures, self.recovery_enabled);
+                    crate::ops_log::emit("guardian",name,"failed",worker.failures as u64,elapsed);
                 }
             }
         }
@@ -162,7 +174,8 @@ impl Guardian {
             "mode": if self.recovery_enabled {"continuous_local_recovery"} else {"observe_only"},
             "scope": "current_process",
             "state": if needs_attention {"needs_attention"} else if incomplete {"checking"} else {"no_observed_fault"},
-            "coverage": "runtime_observation_local_recovery_incident_journal_v4",
+            "coverage": "runtime_observation_local_recovery_incident_journal_v20",
+            "supervised_capabilities":["goal_dispatch","cross_chat_expiry","calendar_availability","extension_registry","integration_registry","backup","provider_circuits","voice_preflight"],
             "runtime": runtime,
             "workers": entries,
             "uncertain_external_replay": false,
@@ -188,6 +201,7 @@ fn runtime_faults(connected:bool, client_running:bool, autopilot_expected:bool, 
 pub(crate) fn init(c:&mut diesel::SqliteConnection)->anyhow::Result<()>{
     sql_query("CREATE TABLE IF NOT EXISTS guardian_incident_state(component TEXT PRIMARY KEY,state TEXT NOT NULL)").execute(c)?;
     sql_query("CREATE TABLE IF NOT EXISTS guardian_incidents(seq INTEGER PRIMARY KEY AUTOINCREMENT,component TEXT NOT NULL,state TEXT NOT NULL,at_ms INTEGER NOT NULL)").execute(c)?;
+    sql_query("CREATE TABLE IF NOT EXISTS guardian_repairs(seq INTEGER PRIMARY KEY AUTOINCREMENT,kind TEXT NOT NULL,affected INTEGER NOT NULL,details TEXT NOT NULL,at_ms INTEGER NOT NULL)").execute(c)?;
     Ok(())
 }
 #[derive(QueryableByName)]
@@ -245,6 +259,17 @@ fn diagnose(fault:&str)->(&'static str,&'static str){
         "autopilot_local_finalization_pending"=>("local_finalization_incomplete","allow_bounded_idempotent_finalization_only"),
         "provider_circuit_degraded"=>("provider_circuit_not_closed","allow_single_provider_probe_or_configured_fallback"),
         "resource_pressure"=>("resource_limit_reached","defer_optional_maintenance"),
+        "goal_repair_failed"=>("goal_local_reconciliation_failed","retry_idempotent_cleanup_without_dispatch"),
+        "followup_outcome_unknown"=>("followup_dispatch_unconfirmed","inspect_persisted_receipt_and_acknowledge_without_retry"),
+        "cross_chat_outcome_unknown"=>("cross_chat_dispatch_unconfirmed","inspect_persisted_receipt_never_repeat_unknown_share"),
+        "operational_log_gap_or_failure"=>("operational_log_integrity","retry_durable_flush_and_report_missing_sequences_without_inventing_events"),
+        "calendar_adapter_attention"=>("calendar_coverage_unverified","retry_read_only_probe_or_request_owner_consent_without_expanding_scope"),
+        "external_backup_stale_or_unverified"=>("external_recovery_point_stale_or_unverified","allow_existing_verified_alternate_slot_sync_no_overwrite_or_restore"),
+        "efficiency_attention"=>("latency_or_cost_gate_attention","inspect_rolling_latency_and_qualified_routes_without_switching_providers"),
+        "extension_registry_invalid"=>("extension_registry_invalid","keep_invalid_extensions_blocked_and_retry_registry_validation"),
+        "integration_registry_invalid"=>("integration_registry_invalid","keep_invalid_tokens_blocked_and_retry_registry_validation"),
+        "queue_repair_failed"=>("queue_local_reconciliation_failed","retry_expiry_only_without_claiming"),
+        "outbound_voice_media_failed"=>("outbound_voice_media_not_established","verify_provider_separately_and_inspect_relay_no_automatic_redial"),
         _=>("unclassified","manual_review"),
     }
 }
@@ -276,14 +301,30 @@ fn journal(st:&crate::store::Store,states:&BTreeMap<String,String>)->anyhow::Res
         Ok(())
     })
 }
+// Local action receipts are persisted atomically with the repair, without identifiers or payloads.
+pub(crate) fn record_repair(c:&mut diesel::SqliteConnection,kind:&str,count:usize,details:&Value,at:i64)->anyhow::Result<()>{
+    anyhow::ensure!(matches!(kind,"live_queue_cleanup"|"goal_followup_cleanup"|"extension_receipt_cleanup"),"unknown repair kind");
+    if count==0{return Ok(())}
+    crate::ops_log::emit("guardian","local_repair","transaction_pending",count as u64,0);
+    sql_query("INSERT INTO guardian_repairs(kind,affected,details,at_ms) VALUES(?,?,?,?)").bind::<Text,_>(kind).bind::<BigInt,_>(i64::try_from(count)?).bind::<Text,_>(details.to_string()).bind::<BigInt,_>(at).execute(c)?;
+    sql_query("DELETE FROM guardian_repairs WHERE seq NOT IN (SELECT seq FROM guardian_repairs ORDER BY seq DESC LIMIT 512)").execute(c)?;
+    Ok(())
+}
+#[derive(QueryableByName)]struct RepairReceipt{
+    #[diesel(sql_type=Text)]kind:String,
+    #[diesel(sql_type=BigInt)]affected:i64,
+    #[diesel(sql_type=Text)]details:String,
+    #[diesel(sql_type=BigInt)]at_ms:i64,
+}
 pub(crate) fn journal_status(st:&crate::store::Store)->anyhow::Result<Value>{
     let mut c=st.read()?;
     let rows=sql_query("SELECT component,state,at_ms FROM guardian_incidents ORDER BY seq DESC LIMIT 20").load::<Incident>(&mut *c)?;
-    Ok(json!({"persistent":true,"retention_max_entries":512,"recent":rows.into_iter().map(|r|json!({"component":r.component,"state":r.state,"at_ms":r.at_ms})).collect::<Vec<_>>()}))
+    let repairs=sql_query("SELECT kind,affected,details,at_ms FROM guardian_repairs ORDER BY seq DESC LIMIT 20").load::<RepairReceipt>(&mut *c)?;
+    Ok(json!({"persistent":true,"retention_max_entries":512,"recent":rows.into_iter().map(|r|json!({"component":r.component,"state":r.state,"at_ms":r.at_ms})).collect::<Vec<_>>(),"recent_repairs":repairs.into_iter().map(|r|json!({"kind":r.kind,"affected":r.affected,"details":serde_json::from_str::<Value>(&r.details).unwrap_or(Value::Null),"at_ms":r.at_ms})).collect::<Vec<_>>()}))
 }
-// Supervisor only for explicitly selected, local read/evaluation workers.
-// Never abort a running blocking operation; only restart after its future
-// actually returns. A process panic in the release build is Railway's concern.
+// Supervisor for explicitly selected repeatable workers. Goal dispatch is safe to
+// restart only after return because its persistent exact-operation claims never replay.
+// Never abort a running blocking operation. Release panic=abort is Railway's concern.
 fn restart_delay(enabled:bool,attempt:u32)->Option<Duration>{
     if !enabled{return None}
     Some(Duration::from_secs(recovery_delay(attempt,300)))
@@ -306,6 +347,7 @@ where F:FnMut(Arc<crate::App>)->Fut,Fut:std::future::Future<Output=()>{
         if let Ok(mut workers)=s.guardian.workers.lock(){
             if let Some(w)=workers.get_mut(name){w.supervisor_restarts=w.supervisor_restarts.saturating_add(1);}
         }
+        crate::ops_log::emit("guardian",name,"supervisor_restart",consecutive as u64,delay.as_millis() as u64);
     }
 }
 // Optional maintenance yields to foreground work when observed memory or disk
@@ -431,21 +473,63 @@ async fn active_provider_recovery(s:&crate::App,queue:Option<&Value>,pressure:u8
     let persisted=s.store.dash_save("guardian_provider_probe",&next).is_ok();
     json!({"enabled":true,"attempted":true,"verified":verified,"reason":reason,"result_persisted":persisted,"daily_limit":Value::Null,"min_interval_secs":PROBE_INTERVAL_SECS,"personal_data_sent":false,"dispatch_replay":false})
 }
+// Historical inbound success cannot hide the latest outbound failure.
+// Count only actual ended outbound attempts; do not treat ringing as failure.
+fn voice_failure_observed(rows:&[crate::store::CallRecord],mut diagnostic:impl FnMut(&str)->Option<Value>)->Option<bool>{
+    for row in rows.iter().filter(|r|r.direction=="outbound"&&r.ended_ms.is_some()){
+        if row.media_connected!=0{return Some(false)}
+        let detail=diagnostic(&row.call_id);
+        if detail.as_ref().and_then(|v|v.pointer("/event_counts/media_setup_failed")).and_then(Value::as_u64).unwrap_or(0)>0{return Some(true)}
+        // A refusal, unanswered call or missing event stream is not proof of either recovery or media failure.
+    }
+    None
+}
+const VOICE_PROBE_COOLDOWN:i64=900;
+fn voice_probe_due(previous:&Value,manual_probe:&Value,now:i64)->bool{
+    if !previous.is_null()&&!previous["last_attempt"].as_i64().is_some_and(|at|now.checked_sub(at).is_some_and(|age|age>=if previous["provider_verified"]==true{21_600}else{VOICE_PROBE_COOLDOWN})){return false}
+    // Avoid re-running a fresh successful provider check just because the separate WhatsApp relay failed.
+    !((manual_probe["duplex_provider_verified"]==true)&&manual_probe["at"].as_i64().is_some_and(|at|now.checked_sub(at).is_some_and(|age|(0..21_600).contains(&age))))
+}
+async fn active_voice_recovery(s:&crate::App,failed:Option<bool>,pressure:u8,starting:bool)->Value{
+    let enabled=s.guardian.recovery_enabled&&std::env::var("V15_GUARDIAN_PROVIDER_PROBES").as_deref()==Ok("1")&&std::env::var("V12_ENABLE_GEMINI").as_deref()==Ok("1");
+    let deferred=|reason:&str|json!({"enabled":enabled,"attempted":false,"reason":reason,"calls_started":0,"relay_verified":false});
+    if !enabled||failed!=Some(true)||starting||pressure!=0||!s.connected.load(Ordering::Acquire)||s.store.pause().unwrap_or(true){return deferred("not_due_or_unavailable")}
+    if !s.call.try_lock().is_ok_and(|slot|slot.is_none()){return deferred("call_busy")}
+    let Ok(previous)=s.store.dash_setting("guardian_voice_probe")else{return deferred("journal_unavailable")};
+    let Ok(existing)=s.store.dash_setting("voice_probe")else{return deferred("journal_unavailable")};
+    let now=chrono::Utc::now().timestamp();
+    if !voice_probe_due(&previous,&existing,now){return deferred("cooldown_or_provider_already_verified")}
+    let Ok(mut config)=s.store.voice_config()else{return deferred("voice_configuration_unavailable")};
+    if config["enabled"]!=true{return deferred("voice_disabled")}
+    let Ok(model)=crate::provider_http::selected_model(&s.store,"live")else{return deferred("model_unavailable")};
+    config["live_model"]=json!(model);
+    let mut reservation=json!({"last_attempt":now,"outcome":"reserved","calls_started":0});
+    if s.store.dash_save("guardian_voice_probe",&reservation).is_err(){return deferred("journal_unavailable")}
+    // This uses only synthetic PCM and the already configured, budget-governed provider.
+    let probe=crate::gemini::preflight(&s.store,&config).await;
+    let verified=probe["duplex_provider_verified"]==true;
+    reservation["outcome"]=probe["status"].clone();reservation["provider_verified"]=json!(verified);
+    let persisted=s.store.dash_save("guardian_voice_probe",&reservation).is_ok();
+    // Keep an independent recovery probe; never overwrite a newer manual diagnostic.
+    json!({"enabled":true,"attempted":true,"provider_verified":verified,"relay_verified":false,"calls_started":0,"result_persisted":persisted,"status":probe["status"],"min_interval_secs":VOICE_PROBE_COOLDOWN})
+}
 pub(crate) async fn monitor(s:Arc<crate::App>){
     let startup=Instant::now();
     let mut recorded=BTreeMap::new();
     let mut restored=false;
     let mut functional=FunctionalHealth::default();
     let mut last_advice_faults=Vec::<&str>::new();
+    let mut last_log_output_errors=0u64;
     let mut decision_advice=Value::Null;
     let mut advice_at:Option<Instant>=None;
     loop{
         s.guardian.begin("runtime");
         let store=s.store.clone();
-        let (queue,prior)=tokio::task::spawn_blocking(move||{
+        let (queue,prior,voice_failed)=tokio::task::spawn_blocking(move||{
             let prior=if restored{None}else{restore_functional(&store).ok()};
-            (store.queue_status().ok(),prior)
-        }).await.unwrap_or((None,None));
+            let voice=store.calls(None,100).ok().and_then(|rows|voice_failure_observed(&rows,|id|store.dash_setting(&format!("voice_signaling:{id}")).ok()));
+            (store.queue_status().ok(),prior,voice)
+        }).await.unwrap_or((None,None,None));
         if let Some(prior)=prior{functional=prior;restored=true;}
         let connected=s.connected.load(Ordering::Acquire);
         let client_running=s.client_running.load(Ordering::Acquire);
@@ -466,7 +550,75 @@ pub(crate) async fn monitor(s:Arc<crate::App>){
         let (resources,pressure)=resource_sample(&s.root,s.guardian.resource_pressure.load(Ordering::Acquire));
         s.guardian.resource_pressure.store(pressure,Ordering::Release);
         if pressure!=0{faults.push("resource_pressure");}
+        if voice_failed==Some(true){faults.push("outbound_voice_media_failed");}
+        // Local cleanup runs independently of the proactive dispatch worker.
+        let goal_repair=if s.guardian.recovery_enabled&&pressure==0{
+            s.guardian.begin("goal_repair");
+            let st=s.store.clone();
+            let result=tokio::task::spawn_blocking(move||crate::goals::guardian_repair(&st,chrono::Utc::now().timestamp_millis())).await;
+            match result{
+                Ok(Ok(v))=>{let _=s.guardian.finish("goal_repair",Outcome::Healthy);
+                    if ["expired","cancelled_stale_revision","scrubbed_terminal_payloads","expired_disclosure_grants","cancelled_changed_source","revoked_changed_source"].iter().any(|k|v[*k].as_u64().unwrap_or(0)>0){crate::events::publish("work");}
+                    v},
+                _=>{let _=s.guardian.finish("goal_repair",Outcome::Failed);faults.push("goal_repair_failed");json!({"state":"failed"})}
+            }
+        }else{let _=s.guardian.finish("goal_repair",Outcome::Skipped);json!({"state":"deferred"})};
+        // The shared cleanup path performs expiry and supersession only. It never claims work.
+        let queue_repair=if s.guardian.recovery_enabled&&pressure==0{
+            s.guardian.begin("queue_repair");
+            let st=s.store.clone();
+            match tokio::task::spawn_blocking(move||st.guardian_reconcile_queue()).await{
+                Ok(Ok(v))=>{let _=s.guardian.finish("queue_repair",Outcome::Healthy);v},
+                _=>{let _=s.guardian.finish("queue_repair",Outcome::Failed);faults.push("queue_repair_failed");json!({"state":"failed"})}
+            }
+        }else{let _=s.guardian.finish("queue_repair",Outcome::Skipped);json!({"state":"deferred"})};
+        if goal_repair["unknown_share_claims"].as_i64().unwrap_or(0)>0{faults.push("cross_chat_outcome_unknown");}
+        if goal_repair["unknown_followup_claims"].as_i64().unwrap_or(0)>0{faults.push("followup_outcome_unknown");}
+        let log_health=if pressure==0{
+            s.guardian.begin("operational_log");let st=s.store.clone();
+            let v=tokio::task::spawn_blocking(move||crate::ops_log::flush(&st)).await.ok().and_then(Result::ok).unwrap_or(json!({"state":"unavailable"}));
+            let output_errors=v["output_errors"].as_u64().unwrap_or(last_log_output_errors);
+            let bad=v["state"]=="unavailable"||v["new_missing"].as_i64().unwrap_or(0)>0||output_errors>last_log_output_errors;
+            last_log_output_errors=output_errors;
+            let _=s.guardian.finish("operational_log",if bad{Outcome::Failed}else{Outcome::Healthy});
+            if bad{faults.push("operational_log_gap_or_failure");}v
+        }else{let _=s.guardian.finish("operational_log",Outcome::Skipped);json!({"state":"deferred"})};
+        let (extension_health,integration_health)=if s.guardian.recovery_enabled&&pressure==0{
+            s.guardian.begin("extension_registry");s.guardian.begin("integration_registry");
+            let st=s.store.clone();let root=s.root.clone();
+            let (extensions,integrations)=tokio::task::spawn_blocking(move||{let now=chrono::Utc::now();(crate::command_engine::guardian_reconcile(&st,now.timestamp_millis()),crate::integrators::guardian_health(&root,now.timestamp()))}).await.unwrap_or_else(|_|(Err(anyhow::anyhow!("registry check interrupted")),Err(anyhow::anyhow!("registry check interrupted"))));
+            let ext_ok=extensions.is_ok();let int_ok=integrations.as_ref().is_ok_and(|v|v["invalid"]==0);
+            let _=s.guardian.finish("extension_registry",if ext_ok{Outcome::Healthy}else{Outcome::Failed});let _=s.guardian.finish("integration_registry",if int_ok{Outcome::Healthy}else{Outcome::Failed});
+            if !ext_ok{faults.push("extension_registry_invalid");}if !int_ok{faults.push("integration_registry_invalid");}
+            (extensions.unwrap_or(json!({"state":"invalid"})),integrations.unwrap_or(json!({"state":"invalid"})))
+        }else{let _=s.guardian.finish("extension_registry",Outcome::Skipped);let _=s.guardian.finish("integration_registry",Outcome::Skipped);(json!({"state":"deferred"}),json!({"state":"deferred"}))};
+        let (efficiency,calendar_adapters)=if pressure==0{
+            s.guardian.begin("efficiency");
+            let st=s.store.clone();
+            let measured=tokio::task::spawn_blocking(move||{
+                let latency=st.efficiency_status()?;let free=crate::free_provider::readiness(&st)?;
+                Ok::<Value,anyhow::Error>(json!({"latency":latency,"free_routes":free,"automatic_provider_switch":false}))
+            }).await;
+            let evidence=measured.ok().and_then(Result::ok).unwrap_or(json!({"state":"unavailable"}));
+            let bad=evidence["state"]=="unavailable"||evidence["latency"]["state"]=="attention"||evidence["free_routes"]["cost_hold"]==true;
+            let outcome=if bad{Outcome::Failed}else if evidence["latency"]["state"]=="insufficient_evidence"{Outcome::Skipped}else{Outcome::Healthy};
+            let _=s.guardian.finish("efficiency",outcome);
+            if bad{faults.push("efficiency_attention");}
+            s.guardian.begin("calendar_adapter_health");
+            let adapters=tokio::time::timeout(Duration::from_secs(2),crate::calendar::guardian_adapter_health(&s.calendar)).await.unwrap_or(json!({"state":"unavailable"}));
+            let status=adapter_outcome(&adapters);
+            let _=s.guardian.finish("calendar_adapter_health",status);
+            if status==Outcome::Failed{faults.push("calendar_adapter_attention");}
+            (evidence,adapters)
+        }else{let _=s.guardian.finish("efficiency",Outcome::Skipped);let _=s.guardian.finish("calendar_adapter_health",Outcome::Skipped);(json!({"state":"deferred"}),json!({"state":"deferred"}))};
+        // Freshness is independently measured; successful last sync is not an unlimited guarantee.
+        s.guardian.begin("external_recovery_point");
+        let root=s.root.clone();let external_point=tokio::task::spawn_blocking(move||crate::backup::external_health(&root,chrono::Utc::now())).await.unwrap_or(json!({"state":"unavailable"}));
+        let backup_outcome=match external_point["state"].as_str(){Some("fresh")=>Outcome::Healthy,Some("not_configured")=>Outcome::Skipped,_=>Outcome::Failed};
+        let _=s.guardian.finish("external_recovery_point",backup_outcome);
+        if backup_outcome==Outcome::Failed{faults.push("external_backup_stale_or_unverified");}
         let probe=active_provider_recovery(&s,queue.as_ref(),pressure,startup.elapsed()<Duration::from_secs(120)).await;
+        let voice_probe=active_voice_recovery(&s,voice_failed,pressure,startup.elapsed()<Duration::from_secs(120)).await;
         let circuits=crate::provider_circuit::status();
         if circuits["models"].as_array().is_some_and(|rows|rows.iter().any(|r|matches!(r["state"].as_str(),Some("open"|"half_open"|"awaiting_probe")))){faults.push("provider_circuit_degraded");}
         if !functional_sample_complete{
@@ -495,12 +647,15 @@ pub(crate) async fn monitor(s:Arc<crate::App>){
                 "connected":connected,"client_running":client_running,"autopilot_expected":expected,
                 "autopilot_worker_running":worker,"live_gate_ready":ready,
                 "ingest_errors":s.ingest_errors.load(Ordering::Relaxed),"queue":queue,
-                "provider_probe_performed":probe["verified"]==true,"provider_probe":probe,"provider_circuits":circuits,"resources":resources,"catalog_cache":s.store.2.status(),"maintenance_deferred":!s.guardian.maintenance_allowed(),"writes_performed":false});
+                "goal_repair":goal_repair,"queue_repair":queue_repair,"log_health":log_health,"extension_health":extension_health,"integration_health":integration_health,"efficiency":efficiency,"calendar_adapters":calendar_adapters,"external_recovery_point":external_point,"voice_recovery_probe":voice_probe,"outbound_voice_failure_observed":voice_failed,"provider_probe_performed":probe["verified"]==true,"provider_probe":probe,"provider_circuits":circuits,"resources":resources,"catalog_cache":s.store.2.status(),"maintenance_deferred":!s.guardian.maintenance_allowed(),"external_writes_performed":false,"writes_performed":false,"local_repair_actions_reported":true});
         }
         let delay=s.guardian.finish("runtime",outcome);
+        crate::ops_log::emit("guardian","runtime_check",if outcome==Outcome::Healthy{"healthy"}else if outcome==Outcome::Skipped{"skipped"}else{"failed"},faults.len() as u64,0);
         let status=s.guardian.status();
         let mut states=incident_states(&status);
         states.extend(functional_incident_states(&status));
+        if !starting{if let Some(failed)=voice_failed{states.insert("functional:outbound_voice_media_failed".into(),if failed{"attention"}else{"healthy"}.into());}}
+        if !starting&&goal_repair["unknown_share_claims"].is_i64(){for (key,fault) in [("unknown_share_claims","cross_chat_outcome_unknown"),("unknown_followup_claims","followup_outcome_unknown")]{if let Some(n)=goal_repair[key].as_i64(){states.insert(format!("functional:{fault}"),if n>0{"attention"}else{"healthy"}.into());}}}
         // Merge only known states; an in-progress check is not a recovery.
         let mut next=recorded.clone();
         next.extend(states);
@@ -695,3 +850,50 @@ mod functional_tests{
 
 #[cfg(test)]mod guardian_outbox_tests{use super::*;
 #[test]fn incident_and_recovery_emit_once_without_skipped_clear(){let st=crate::store::Store::open(std::path::Path::new(":memory:")).unwrap();let mut states=BTreeMap::from([("calendar_availability".to_owned(),"healthy".to_owned())]);journal(&st,&states).unwrap();states.insert("calendar_availability".into(),"attention".into());journal(&st,&states).unwrap();journal(&st,&states).unwrap();states.insert("calendar_availability".into(),"not_applicable".into());journal(&st,&states).unwrap();states.insert("calendar_availability".into(),"healthy".into());journal(&st,&states).unwrap();journal(&st,&states).unwrap();let mut c=st.read().unwrap();#[derive(QueryableByName)]struct Out{#[diesel(sql_type=Text)]state:String}let rows=sql_query("SELECT state FROM activity WHERE kind='bark_guardian' ORDER BY seq").load::<Out>(&mut *c).unwrap();assert_eq!(rows.iter().map(|r|r.state.as_str()).collect::<Vec<_>>(),vec!["attention","healthy"]);}}
+
+#[cfg(test)]mod voice_recovery_tests{
+    use super::*;
+    fn row(id:&str,direction:&str,media:i32,ended:bool)->crate::store::CallRecord{
+        crate::store::CallRecord{call_id:id.into(),peer:"fixture".into(),direction:direction.into(),ai:1,state:"ended".into(),created_ms:1000,ended_ms:ended.then_some(1100),media_connected:media}
+    }
+    #[test]fn no_false_recovery_from_inbound_or_unanswered_calls(){
+        let fail=|id:&str|if id=="failed"{Some(json!({"event_counts":{"media_setup_failed":1}}))}else{None};
+        let history=[row("in","inbound",1,true),row("unanswered","outbound",0,true),row("failed","outbound",0,true),row("old","outbound",1,true)];
+        assert_eq!(voice_failure_observed(&history,fail),Some(true));
+        assert_eq!(voice_failure_observed(&[row("in","inbound",1,true),row("ringing","outbound",0,false)],|_|None),None);
+        assert_eq!(voice_failure_observed(&[row("new","outbound",1,true),row("failed","outbound",0,true)],fail),Some(false));
+    }
+    #[test]fn synthetic_probe_is_rate_limited_and_fresh_provider_evidence_prevents_reprobe(){
+        let now=100000;
+        assert!(voice_probe_due(&Value::Null,&Value::Null,now));
+        assert!(!voice_probe_due(&json!({"last_attempt":now-899}),&Value::Null,now));
+        assert!(!voice_probe_due(&json!({"last_attempt":now+1}),&Value::Null,now));
+        assert!(voice_probe_due(&json!({"last_attempt":now-900}),&Value::Null,now));
+        assert!(!voice_probe_due(&json!({"last_attempt":now-900,"provider_verified":true}),&Value::Null,now));
+        assert!(!voice_probe_due(&Value::Null,&json!({"at":now-5,"duplex_provider_verified":true}),now));
+    }
+}
+
+fn adapter_outcome(v:&Value)->Outcome{
+    if v["state"]=="unavailable"{return Outcome::Failed}
+    let apple=&v["icloud"];let google=&v["google"];
+    let configured=apple["credentials_present"]==true||google["configured"]==true;
+    if !configured{return Outcome::Skipped}
+    if apple["credentials_present"]==true&&(apple["configured"]!=true||apple["verified"]!=true){return Outcome::Failed}
+    if google["configured"]==true&&(google["connected"]!=true||google["selected_scope_valid"]!=true){return Outcome::Failed}
+    // Google connection evidence is not a live availability test.
+    if google["configured"]==true{return Outcome::Skipped}
+    Outcome::Healthy
+}
+pub(crate) fn qualification_test()->anyhow::Result<()>{
+    anyhow::ensure!(cfg!(panic="unwind"),"Guardian requires unwind-enabled shipping binary");
+    // Pure fixture: no account, network or production state is initialized.
+    let captured=std::panic::catch_unwind(||panic!("synthetic Guardian recovery fixture"));
+    anyhow::ensure!(captured.is_err(),"panic recovery unavailable");
+    let g=Guardian::new(true);g.begin("goal_dispatch");g.finish("goal_dispatch",Outcome::Failed);
+    anyhow::ensure!(g.status()["workers"]["goal_dispatch"]["consecutive_failures"]==1,"failure not recorded");
+    g.begin("goal_dispatch");g.finish("goal_dispatch",Outcome::Healthy);
+    anyhow::ensure!(g.status()["workers"]["goal_dispatch"]["consecutive_failures"]==0,"recovery not recorded");
+    println!("BEA_QUALIFICATION guardian_release_recovery=pass synthetic=true");Ok(())
+}
+#[cfg(test)]mod adapter_tests{use super::*;#[test]fn configured_but_unverified_is_not_healthy(){assert_eq!(adapter_outcome(&json!({"icloud":{"credentials_present":true,"configured":true,"verified":false}})),Outcome::Failed);assert_eq!(adapter_outcome(&json!({"google":{"configured":true,"connected":true,"selected_scope_valid":true}})),Outcome::Skipped);assert_eq!(adapter_outcome(&json!({"icloud":{"credentials_present":true,"configured":true,"verified":true}})),Outcome::Healthy);}}
