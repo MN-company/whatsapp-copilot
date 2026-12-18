@@ -213,8 +213,9 @@ fn transcode(bytes:Vec<u8>)->Result<Vec<u8>>{
     let format=if bytes.starts_with(b"RIFF")&&bytes.get(8..12)==Some(b"WAVE"){"wav"}else if bytes.starts_with(b"ID3")||bytes.get(..2).is_some_and(|b|b[0]==0xff&&b[1]&0xe0==0xe0){"mp3"}else if bytes.starts_with(b"fLaC"){"flac"}else if bytes.starts_with(b"OggS"){"ogg"}else if bytes.get(4..8)==Some(b"ftyp"){"mov"}else{bail!("unsupported audio format")};
     static AUDIO_WORKER:std::sync::Mutex<()>=std::sync::Mutex::new(());
     let _slot=AUDIO_WORKER.try_lock().map_err(|_|anyhow::anyhow!("audio converter busy"))?;
+    // Bound decoder, encoder and filter threads independently: FFmpeg otherwise derives pools from host CPUs, which can exhaust RLIMIT_AS in a container.
     let mut cmd=Command::new("/usr/bin/timeout");
-    cmd.process_group(0).args(["--kill-after=2s","20s","/usr/bin/ffmpeg","-v","error","-nostdin","-protocol_whitelist","pipe","-f",format,"-i","pipe:0","-map","0:a:0","-vn","-sn","-dn","-t","300","-threads","1","-ac","1","-ar","48000","-c:a","libopus","-b:a","24k","-f","ogg","pipe:1"]).env_clear().current_dir("/").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    cmd.process_group(0).args(["--kill-after=2s","20s","/usr/bin/ffmpeg","-v","error","-nostdin","-cpucount","1","-filter_threads","1","-filter_complex_threads","1","-threads","1","-protocol_whitelist","pipe","-f",format,"-i","pipe:0","-map","0:a:0","-vn","-sn","-dn","-t","300","-threads","1","-ac","1","-ar","48000","-c:a","libopus","-b:a","24k","-f","ogg","pipe:1"]).env_clear().current_dir("/").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
     unsafe{cmd.pre_exec(||{let cpu=libc::rlimit{rlim_cur:10,rlim_max:12};let mem=libc::rlimit{rlim_cur:512*1024*1024,rlim_max:512*1024*1024};if libc::setrlimit(libc::RLIMIT_CPU,&cpu)!=0||libc::setrlimit(libc::RLIMIT_AS,&mem)!=0{return Err(std::io::Error::last_os_error())}
         #[cfg(target_os="linux")]
         if libc::prctl(libc::PR_SET_NO_NEW_PRIVS,1,0,0,0)!=0{return Err(std::io::Error::last_os_error())}Ok(())});}
@@ -224,7 +225,7 @@ fn transcode(bytes:Vec<u8>)->Result<Vec<u8>>{
     let mut out=Vec::new();let read=child.stdout.take().context("audio output")?.take(MAX as u64+1).read_to_end(&mut out);
     if read.is_err()||out.len()>MAX{unsafe{libc::kill(-(child.id() as i32),libc::SIGKILL);};let _=child.kill();}
     let status=child.wait()?;let wrote=writer.join().map_err(|_|anyhow::anyhow!("audio writer failed"))?;
-    read?;wrote?;ensure!(status.success()&&out.len()<=MAX&&mime("",&out).0=="audio/ogg","audio conversion failed");Ok(out)
+    read?;wrote?;ensure!(status.success(),"audio converter exited unsuccessfully ({status})");ensure!(out.len()<=MAX,"audio conversion exceeded output limit");ensure!(mime("",&out).0=="audio/ogg","audio converter produced non-Opus output");Ok(out)
 }
 // Read dimensions and animation from WebP headers, with bounded RIFF chunks.
 fn sticker_dimensions(b:&[u8])->Result<(u32,u32,bool)>{
@@ -352,9 +353,9 @@ pub(crate) fn qualification_test()->Result<()>{
     wav.extend_from_slice(&2u16.to_le_bytes());wav.extend_from_slice(&16u16.to_le_bytes());
     wav.extend_from_slice(b"data");wav.extend_from_slice(&n.to_le_bytes());
     for i in 0..samples{let sample=if i%36<18{1000i16}else{-1000i16};wav.extend_from_slice(&sample.to_le_bytes());}
-    let ogg=transcode(wav)?;
+    let ogg=transcode(wav).context("synthetic WAV qualification")?;
     ensure!(ogg.starts_with(b"OggS")&&ogg.windows(8).any(|w|w==b"OpusHead"),"audio qualification format");
-    let again=transcode(ogg)?;
+    let again=transcode(ogg).context("synthetic Opus roundtrip qualification")?;
     ensure!(again.starts_with(b"OggS")&&again.windows(8).any(|w|w==b"OpusHead"),"audio qualification roundtrip");
     ensure!(transcode(b"not audio".to_vec()).is_err(),"audio qualification invalid input accepted");
     println!("media-qualification: synthetic WAV and Opus roundtrip under limits; invalid input rejected");
