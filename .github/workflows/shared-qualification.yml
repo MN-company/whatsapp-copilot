@@ -26,6 +26,7 @@ jobs:
           test "$(git hash-object 'tests/test_integrators.py')" = 'd1912c8e4383f28d9db9721a1ba1a93492a139e3'
           test "$(git hash-object 'tests/test_v15_selfhost.py')" = 'f6168ed14d92ca69392a48d365c02e61ea1ee9e4'
           test "$(git hash-object 'tests/test_v18_backup_pull.py')" = '84a66393ae6c6b7c6cff8357f2f73581038a5d27'
+          test "$(git hash-object 'scripts/benchmark_v20_planner.py')" = '782b5ec95fe8d8472683196891a4cc5b397b34cd'
       - name: SDK and local synthetic tests (no provider credentials)
         run: |
           node --test sdk/javascript/test.mjs
@@ -34,3 +35,5 @@ jobs:
           python3 -m unittest discover -s tests -p test_integrators.py
           python3 -m unittest discover -s tests -p test_v15_selfhost.py
           python3 -m unittest discover -s tests -p test_v18_backup_pull.py
+      - name: Synthetic planner regression (60,000 fictional records)
+        run: python3 scripts/benchmark_v20_planner.py
