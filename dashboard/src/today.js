@@ -488,7 +488,7 @@ function goalCard(g){
    el.append(effort);
    const cal=node("div",null,"goal-calendar-plan"),minutes=node("input"),days=node("input"),result=node("div",null,"goal-result");minutes.type=days.type="number";minutes.min="15";minutes.max="480";minutes.value="60";days.min="1";days.max="7";days.value="3";
    const durationLabel=node("label","Durata (minuti)"),horizonLabel=node("label","Orizzonte (giorni)");durationLabel.append(minutes);horizonLabel.append(days);
-   const provider=node("select"),providerLabel=node("label","Calendari");for(const [id,title] of [["icloud","iCloud"],["google","Google"],["both","iCloud e Google"]]){const opt=node("option",title);opt.value=id;provider.append(opt)}provider.value="icloud";providerLabel.append(provider);
+   const provider=node("select"),providerLabel=node("label","Calendari");for(const [id,title] of [["icloud","iCloud"],["google","Google"],["both","iCloud e Google"]]){const opt=node("option",title);opt.value=id;provider.append(opt)}provider.value="icloud";provider.ariaLabel="Calendari";providerLabel.append(provider);
    cal.append(durationLabel,horizonLabel,providerLabel,action("Cerca finestre in agenda",async()=>{
     const duration_minutes=Number(minutes.value),horizon_days=Number(days.value);if(!Number.isInteger(duration_minutes)||duration_minutes<15||duration_minutes>480||!Number.isInteger(horizon_days)||horizon_days<1||horizon_days>7)throw Error("Controlla durata e orizzonte.");
     const epoch=generation,local=v20GoalEpoch;const v=await call("v20_goal_calendar_plan",{goal_id:g.id,expected_revision:g.revision,duration_minutes,horizon_days,provider:provider.value,confirmed:true});
