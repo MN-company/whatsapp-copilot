@@ -214,10 +214,12 @@ fn transcode_inner(bytes:Vec<u8>,synthetic_diagnostics:bool)->Result<Vec<u8>>{
     let format=if bytes.starts_with(b"RIFF")&&bytes.get(8..12)==Some(b"WAVE"){"wav"}else if bytes.starts_with(b"ID3")||bytes.get(..2).is_some_and(|b|b[0]==0xff&&b[1]&0xe0==0xe0){"mp3"}else if bytes.starts_with(b"fLaC"){"flac"}else if bytes.starts_with(b"OggS"){"ogg"}else if bytes.get(4..8)==Some(b"ftyp"){"mov"}else{bail!("unsupported audio format")};
     static AUDIO_WORKER:std::sync::Mutex<()>=std::sync::Mutex::new(());
     let _slot=AUDIO_WORKER.try_lock().map_err(|_|anyhow::anyhow!("audio converter busy"))?;
-    // Bound decoder, encoder and filter threads independently: FFmpeg otherwise derives pools from host CPUs, which can exhaust RLIMIT_AS in a container.
+    // Bound decoder, encoder and filter threads independently. FFmpeg still starts muxer/filter pthreads;
+    // a 512 MiB virtual-address cap produced pthread_create(EAGAIN) on the CI runtime.
+    // Limit stack reservation per thread and keep a 1 GiB virtual-address ceiling.
     let mut cmd=Command::new("/usr/bin/timeout");
     cmd.process_group(0).args(["--kill-after=2s","20s","/usr/bin/ffmpeg","-v","error","-nostdin","-cpucount","1","-filter_threads","1","-filter_complex_threads","1","-threads","1","-protocol_whitelist","pipe","-f",format,"-i","pipe:0","-map","0:a:0","-vn","-sn","-dn","-t","300","-threads","1","-ac","1","-ar","48000","-c:a","libopus","-b:a","24k","-f","ogg","pipe:1"]).env_clear().current_dir("/").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(if synthetic_diagnostics{Stdio::inherit()}else{Stdio::null()});
-    unsafe{cmd.pre_exec(||{let cpu=libc::rlimit{rlim_cur:10,rlim_max:12};let mem=libc::rlimit{rlim_cur:512*1024*1024,rlim_max:512*1024*1024};if libc::setrlimit(libc::RLIMIT_CPU,&cpu)!=0||libc::setrlimit(libc::RLIMIT_AS,&mem)!=0{return Err(std::io::Error::last_os_error())}
+    unsafe{cmd.pre_exec(||{let cpu=libc::rlimit{rlim_cur:10,rlim_max:12};let mem=libc::rlimit{rlim_cur:1024*1024*1024,rlim_max:1024*1024*1024};let stack=libc::rlimit{rlim_cur:2*1024*1024,rlim_max:2*1024*1024};if libc::setrlimit(libc::RLIMIT_CPU,&cpu)!=0||libc::setrlimit(libc::RLIMIT_STACK,&stack)!=0||libc::setrlimit(libc::RLIMIT_AS,&mem)!=0{return Err(std::io::Error::last_os_error())}
         #[cfg(target_os="linux")]
         if libc::prctl(libc::PR_SET_NO_NEW_PRIVS,1,0,0,0)!=0{return Err(std::io::Error::last_os_error())}Ok(())});}
     crate::media_sandbox::prepare(&mut cmd)?;
