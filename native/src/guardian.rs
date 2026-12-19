@@ -479,6 +479,10 @@ async fn active_provider_recovery(s:&crate::App,queue:Option<&Value>,pressure:u8
 fn runtime_log_due(current:&[&str],previous:&[&str],elapsed:Option<Duration>)->bool{
     current.len()!=previous.len()||current.iter().any(|f|!previous.contains(f))||elapsed.is_none_or(|d|d>=Duration::from_secs(3600))
 }
+fn runtime_fault_transitions(previous:&[&'static str],current:&[&'static str])->(Vec<&'static str>,Vec<&'static str>){
+    (current.iter().copied().filter(|f|!previous.contains(f)).collect(),
+     previous.iter().copied().filter(|f|!current.contains(f)).collect())
+}
 fn voice_media_failure(detail:&Value)->bool{
     ["media_setup_failed","relay_allocate_failed","relay_allocate_timeout","relay_reconnect_timeout","audio_format_mismatch"].iter()
         .any(|k|detail["event_counts"][*k].as_u64().unwrap_or(0)>0)
@@ -701,6 +705,9 @@ pub(crate) async fn monitor(s:Arc<crate::App>){
         }
         let delay=s.guardian.finish("runtime",outcome);
         if runtime_log_due(&faults,&last_runtime_log_faults,last_runtime_log_at.map(|t|t.elapsed())){
+            let (opened,recovered)=runtime_fault_transitions(&last_runtime_log_faults,&faults);
+            for fault in opened{crate::ops_log::emit("guardian","fault_open",fault,1,0);}
+            for fault in recovered{crate::ops_log::emit("guardian","fault_recovered",fault,1,0);}
             crate::ops_log::emit("guardian","runtime_check",if outcome==Outcome::Healthy{"healthy"}else if outcome==Outcome::Skipped{"skipped"}else{"failed"},faults.len() as u64,0);
             last_runtime_log_faults=faults.clone();last_runtime_log_at=Some(Instant::now());
         }
@@ -911,6 +918,9 @@ mod functional_tests{
  assert!(runtime_log_due(&["outbound_voice_media_failed"],&["outbound_voice_media_failed"],Some(Duration::from_secs(3600))));
  assert!(runtime_log_due(&[],&["outbound_voice_media_failed"],Some(Duration::from_secs(1))));
  assert!(runtime_log_due(&["external_backup_stale_or_unverified"],&["outbound_voice_media_failed"],Some(Duration::from_secs(1))));
+ let (opened,recovered)=runtime_fault_transitions(&["outbound_voice_media_failed"],&["external_backup_stale_or_unverified"]);
+ assert_eq!(opened,vec!["external_backup_stale_or_unverified"]);
+ assert_eq!(recovered,vec!["outbound_voice_media_failed"]);
 }}
 #[cfg(test)]mod voice_recovery_tests{
     use super::*;

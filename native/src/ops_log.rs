@@ -10,7 +10,7 @@ static COMMITTED_NEXT:AtomicU64=AtomicU64::new(0);
 static FLUSH_LOCK:Mutex<()>=Mutex::new(());
 static INSTANCE:LazyLock<String>=LazyLock::new(||format!("{:016x}",rand::random::<u64>()));
 fn severity(event:&str,code:&str)->&'static str{
- if event=="media_setup_failed"||matches!(code,"failed"|"failed_no_retry"|"unknown_no_retry"|"blocked_before_dispatch"|"unavailable"|"provider_error"|"provider_timeout"|"provider_invalid_json"|"provider_invalid_decision"){"warn"}else{"info"}
+ if matches!(event,"media_setup_failed"|"fault_open")||matches!(code,"failed"|"failed_no_retry"|"unknown_no_retry"|"blocked_before_dispatch"|"unavailable"|"provider_error"|"provider_timeout"|"provider_invalid_json"|"provider_invalid_decision"){"warn"}else{"info"}
 }
 pub(crate) fn emit(component:&'static str,event:&'static str,code:&'static str,n:u64,elapsed_ms:u64){
  let severity=severity(event,code);
@@ -26,7 +26,7 @@ pub(crate) fn snapshot()->Value{
 }
 pub(crate) fn outcome(s:&str)->&'static str{match s{"accepted"=>"accepted","draft_ready"=>"draft_ready","needs_owner"=>"needs_owner","skipped"=>"skipped","unknown_no_retry"=>"unknown_no_retry","failed_no_retry"=>"failed_no_retry","blocked_before_dispatch"=>"blocked_before_dispatch","superseded"=>"superseded","handled_outgoing"=>"handled_outgoing",_=>"other"}}
 pub(crate) fn reason(s:&str)->&'static str{match s{"review_support_unverified"=>"review_support_unverified","routing_safety"=>"routing_safety","owner_active"=>"owner_active","global_pause"=>"global_pause","provider_timeout"=>"provider_timeout","provider_budget"=>"provider_budget","generation_abstained"=>"generation_abstained","route_uncertain"=>"route_uncertain","in_scope"=>"in_scope","clarification"=>"clarification","no_response_needed"=>"no_response_needed","media_unavailable"=>"media_unavailable","stale_context"=>"stale_context","ok"=>"ok","provider_error"=>"provider_error","provider_invalid_json"=>"provider_invalid_json","provider_invalid_decision"=>"provider_invalid_decision",_=>"other"}}
-#[cfg(test)]mod tests{use super::*;#[test]fn voice_failure_is_warning_regardless_of_redacted_cause(){assert_eq!(severity("media_setup_failed","media_backend_failure"),"warn");assert_eq!(severity("runtime_check","healthy"),"info");assert_eq!(severity("runtime_check","failed"),"warn");}#[test]fn arbitrary_input_is_never_logged_as_code(){assert_eq!(reason("private-message-or-token"),"other");assert_eq!(outcome("private-id"),"other");assert_eq!(reason("review_support_unverified"),"review_support_unverified");}}
+#[cfg(test)]mod tests{use super::*;#[test]fn voice_failure_is_warning_regardless_of_redacted_cause(){assert_eq!(severity("media_setup_failed","media_backend_failure"),"warn");assert_eq!(severity("fault_open","outbound_voice_media_failed"),"warn");assert_eq!(severity("fault_recovered","outbound_voice_media_failed"),"info");assert_eq!(severity("runtime_check","healthy"),"info");assert_eq!(severity("runtime_check","failed"),"warn");}#[test]fn arbitrary_input_is_never_logged_as_code(){assert_eq!(reason("private-message-or-token"),"other");assert_eq!(outcome("private-id"),"other");assert_eq!(reason("review_support_unverified"),"review_support_unverified");}}
 
 use diesel::{Connection,RunQueryDsl,sql_query,QueryableByName,SqliteConnection,sql_types::{Text,BigInt}};
 use anyhow::{Result,Context,ensure};
