@@ -156,7 +156,7 @@ impl EventHandler for Observer {
                     let group=autopilot::group_chat(&chat);
                     if group{
                         autopilot::group_ingress_note("observed");
-                        if !autopilot::enabled()||m.message.text_content().is_none(){autopilot::group_ingress_note("unsupported");continue}
+                        if let Some(reason)=autopilot::group_ingress_gate(autopilot::enabled(),m.message.text_content().is_some()){autopilot::group_ingress_note(reason);continue}
                         let Ok(p)=self.store.policy(&chat)else{autopilot::group_ingress_note("policy_blocked");continue};
                         if !autopilot::group_policy(&p)||p["paused"]==true||!matches!(p["mode"].as_str(),Some("automatic"|"draft")){autopilot::group_ingress_note("policy_blocked");continue}
                         autopilot::group_ingress_note("seen");

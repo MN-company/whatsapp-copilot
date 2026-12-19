@@ -36,7 +36,7 @@ pub fn allow_live_event(ready:bool,live_batch:bool,offline:bool)->bool{
 struct Running;
 impl Drop for Running{fn drop(&mut self){RUNNING.store(false,Ordering::Release);note_ready(false);}}
 pub fn note_drop(){DROPPED.fetch_add(1,Ordering::Relaxed);}
-pub fn status()->Value{json!({"configured":enabled(),"worker_running":RUNNING.load(Ordering::Acquire),"jobs_received":RECEIVED.load(Ordering::Relaxed),"jobs_completed":COMPLETED.load(Ordering::Relaxed),"jobs_dropped":DROPPED.load(Ordering::Relaxed),"job_errors":JOB_ERRORS.load(Ordering::Relaxed),"terminated_tasks_recovered":TASK_RECOVERIES.load(Ordering::Relaxed),"local_finalization_pending":FINALIZATION_PENDING.load(Ordering::Relaxed),"live_event_gate_ready":LIVE_READY.load(Ordering::Acquire),"live_events_seen":LIVE_SEEN.load(Ordering::Relaxed),"offline_events_skipped":OFFLINE_SKIPPED.load(Ordering::Relaxed),"pre_ready_events_skipped":GATE_SKIPPED.load(Ordering::Relaxed),"reply_engine_revision":env!("CARGO_PKG_VERSION"),"private_ingress_policy_skipped":PRIVATE_POLICY_SKIPPED.load(Ordering::Relaxed),"group_ingress":{"observed":GROUP_OBSERVED.load(Ordering::Relaxed),"policy_blocked":GROUP_POLICY_BLOCKED.load(Ordering::Relaxed),"unsupported_or_disabled":GROUP_UNSUPPORTED.load(Ordering::Relaxed),"seen":GROUP_SEEN.load(Ordering::Relaxed),"no_identity":GROUP_NO_IDENTITY.load(Ordering::Relaxed),"not_addressed":GROUP_NOT_ADDRESSED.load(Ordering::Relaxed),"protocol_match":GROUP_PROTOCOL_MATCH.load(Ordering::Relaxed),"rendered_match":GROUP_RENDERED_MATCH.load(Ordering::Relaxed),"quote_match":GROUP_QUOTE_MATCH.load(Ordering::Relaxed),"enqueued":GROUP_ENQUEUED.load(Ordering::Relaxed),"enqueue_rejected":GROUP_ENQUEUE_REJECTED.load(Ordering::Relaxed)},"counter_scope":"current_process"})}
+pub fn status()->Value{json!({"configured":enabled(),"worker_running":RUNNING.load(Ordering::Acquire),"jobs_received":RECEIVED.load(Ordering::Relaxed),"jobs_completed":COMPLETED.load(Ordering::Relaxed),"jobs_dropped":DROPPED.load(Ordering::Relaxed),"job_errors":JOB_ERRORS.load(Ordering::Relaxed),"terminated_tasks_recovered":TASK_RECOVERIES.load(Ordering::Relaxed),"local_finalization_pending":FINALIZATION_PENDING.load(Ordering::Relaxed),"live_event_gate_ready":LIVE_READY.load(Ordering::Acquire),"live_events_seen":LIVE_SEEN.load(Ordering::Relaxed),"offline_events_skipped":OFFLINE_SKIPPED.load(Ordering::Relaxed),"pre_ready_events_skipped":GATE_SKIPPED.load(Ordering::Relaxed),"reply_engine_revision":env!("CARGO_PKG_VERSION"),"private_ingress_policy_skipped":PRIVATE_POLICY_SKIPPED.load(Ordering::Relaxed),"group_ingress":{"observed":GROUP_OBSERVED.load(Ordering::Relaxed),"policy_blocked":GROUP_POLICY_BLOCKED.load(Ordering::Relaxed),"unsupported_or_disabled":GROUP_UNSUPPORTED.load(Ordering::Relaxed),"autopilot_disabled":GROUP_DISABLED.load(Ordering::Relaxed),"non_text":GROUP_NON_TEXT.load(Ordering::Relaxed),"seen":GROUP_SEEN.load(Ordering::Relaxed),"no_identity":GROUP_NO_IDENTITY.load(Ordering::Relaxed),"not_addressed":GROUP_NOT_ADDRESSED.load(Ordering::Relaxed),"protocol_match":GROUP_PROTOCOL_MATCH.load(Ordering::Relaxed),"rendered_match":GROUP_RENDERED_MATCH.load(Ordering::Relaxed),"quote_match":GROUP_QUOTE_MATCH.load(Ordering::Relaxed),"enqueued":GROUP_ENQUEUED.load(Ordering::Relaxed),"enqueue_rejected":GROUP_ENQUEUE_REJECTED.load(Ordering::Relaxed)},"counter_scope":"current_process"})}
 pub(crate) fn private_chat(chat:&str)->bool{
     chat.split_once('@').is_some_and(|(id,domain)|!id.is_empty()&&id.bytes().all(|b|b.is_ascii_digit())&&matches!(domain,"s.whatsapp.net"|"lid"))
 }
@@ -45,6 +45,8 @@ static PRIVATE_POLICY_SKIPPED:AtomicU64=AtomicU64::new(0);
 static GROUP_OBSERVED:AtomicU64=AtomicU64::new(0);
 static GROUP_POLICY_BLOCKED:AtomicU64=AtomicU64::new(0);
 static GROUP_UNSUPPORTED:AtomicU64=AtomicU64::new(0);
+static GROUP_DISABLED:AtomicU64=AtomicU64::new(0);
+static GROUP_NON_TEXT:AtomicU64=AtomicU64::new(0);
 static GROUP_SEEN:AtomicU64=AtomicU64::new(0);
 static GROUP_NO_IDENTITY:AtomicU64=AtomicU64::new(0);
 static GROUP_NOT_ADDRESSED:AtomicU64=AtomicU64::new(0);
@@ -54,8 +56,13 @@ static GROUP_QUOTE_MATCH:AtomicU64=AtomicU64::new(0);
 static GROUP_ENQUEUED:AtomicU64=AtomicU64::new(0);
 static GROUP_ENQUEUE_REJECTED:AtomicU64=AtomicU64::new(0);
 pub(crate) fn group_ingress_note(kind:&str){
-    let counter=match kind{"observed"=>&GROUP_OBSERVED,"policy_blocked"=>&GROUP_POLICY_BLOCKED,"unsupported"=>&GROUP_UNSUPPORTED,"seen"=>&GROUP_SEEN,"no_identity"=>&GROUP_NO_IDENTITY,"not_addressed"=>&GROUP_NOT_ADDRESSED,"protocol_match"=>&GROUP_PROTOCOL_MATCH,"rendered_match"=>&GROUP_RENDERED_MATCH,"quote_match"=>&GROUP_QUOTE_MATCH,"enqueued"=>&GROUP_ENQUEUED,_=>&GROUP_ENQUEUE_REJECTED};
+    let counter=match kind{"observed"=>&GROUP_OBSERVED,"policy_blocked"=>&GROUP_POLICY_BLOCKED,"unsupported"=>&GROUP_UNSUPPORTED,"disabled"=>&GROUP_DISABLED,"non_text"=>&GROUP_NON_TEXT,"seen"=>&GROUP_SEEN,"no_identity"=>&GROUP_NO_IDENTITY,"not_addressed"=>&GROUP_NOT_ADDRESSED,"protocol_match"=>&GROUP_PROTOCOL_MATCH,"rendered_match"=>&GROUP_RENDERED_MATCH,"quote_match"=>&GROUP_QUOTE_MATCH,"enqueued"=>&GROUP_ENQUEUED,_=>&GROUP_ENQUEUE_REJECTED};
     counter.fetch_add(1,Ordering::Relaxed);
+    if matches!(kind,"disabled"|"non_text"){GROUP_UNSUPPORTED.fetch_add(1,Ordering::Relaxed);}
+}
+// Disabled automation and non-text messages require different remedies.
+pub(crate) fn group_ingress_gate(auto_enabled:bool,has_text:bool)->Option<&'static str>{
+    if !auto_enabled{Some("disabled")}else if !has_text{Some("non_text")}else{None}
 }
 // Compare account identities, never exact device-address strings. Only
 // accepted PN/LID families and the authenticated account's own IDs qualify.
@@ -1231,4 +1238,12 @@ pub async fn run(s:Arc<App>,mut rx:tokio::sync::mpsc::Receiver<Job>){
  assert!(neutral_question("Ciao", &uncertain,true).is_none());
  assert!(neutral_question("Come mai?", &json!({"supported":{"confidence":0.95,"noul":0.1}}),true).is_none());
  assert!(neutral_question("Come mai?", &Value::Null,true).is_none());
+}}
+
+#[cfg(test)]mod group_ingress_gate_tests{use super::*;
+#[test]fn separates_disabled_autopilot_from_non_text_group_input(){
+ assert_eq!(group_ingress_gate(false,true),Some("disabled"));
+ assert_eq!(group_ingress_gate(false,false),Some("disabled"));
+ assert_eq!(group_ingress_gate(true,false),Some("non_text"));
+ assert_eq!(group_ingress_gate(true,true),None);
 }}

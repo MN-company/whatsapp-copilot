@@ -72,16 +72,21 @@ pub async fn scheduled(root:std::path::PathBuf,guardian:std::sync::Arc<crate::gu
             let mut config=json!({});
             crate::external_backup::decorate(&root,&mut config);
             let remaining=external_remaining(&config,chrono::Utc::now());
+            let mut verified_remaining=remaining;
             let outcome=if config["external_configured"]!=true || !local_ok {
                 Outcome::Skipped
-            } else if remaining.is_some_and(|n|n>600) || crate::external_backup::sync(&root).await.is_ok() {
+            } else if verified_remaining.is_some_and(|n|n>600) {
                 Outcome::Healthy
             } else {
-                Outcome::Failed
+                let synced=crate::external_backup::sync(&root).await.is_ok();
+                let mut refreshed=json!({});
+                crate::external_backup::decorate(&root,&mut refreshed);
+                verified_remaining=external_remaining(&refreshed,chrono::Utc::now());
+                if synced&&verified_remaining.is_some(){Outcome::Healthy}else{Outcome::Failed}
             };
+            // A successful HTTP exchange alone cannot mark an unverified recovery point healthy.
             let next_check=if outcome==Outcome::Healthy{
-                let mut refreshed=json!({});crate::external_backup::decorate(&root,&mut refreshed);
-                Some(external_refresh_delay(external_remaining(&refreshed,chrono::Utc::now()).unwrap_or(0)))
+                Some(external_refresh_delay(verified_remaining.unwrap_or(0)))
             }else{None};
             let retry=guardian.finish_with_delay("backup_external",outcome,next_check);
             next_external=Instant::now()+if !local_ok{delay}else{retry};

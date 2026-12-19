@@ -475,11 +475,53 @@ async fn active_provider_recovery(s:&crate::App,queue:Option<&Value>,pressure:u8
 }
 // Historical inbound success cannot hide the latest outbound failure.
 // Count only actual ended outbound attempts; do not treat ringing as failure.
+fn voice_media_failure(detail:&Value)->bool{
+    ["media_setup_failed","relay_allocate_failed","relay_allocate_timeout","relay_reconnect_timeout","audio_format_mismatch"].iter()
+        .any(|k|detail["event_counts"][*k].as_u64().unwrap_or(0)>0)
+}
+// Only an allowlisted label is exposed to InfoLog/Guardian; never an upstream reason or peer identifier.
+fn voice_media_category(detail:&Value)->&'static str{
+    if detail["event_counts"]["relay_allocate_failed"].as_u64().unwrap_or(0)>0{return "relay_allocate_failed"}
+    if detail["event_counts"]["relay_allocate_timeout"].as_u64().unwrap_or(0)>0{return "relay_allocate_timeout"}
+    if detail["event_counts"]["relay_reconnect_timeout"].as_u64().unwrap_or(0)>0{return "relay_reconnect_timeout"}
+    if detail["event_counts"]["audio_format_mismatch"].as_u64().unwrap_or(0)>0{return "audio_format_mismatch"}
+    match detail.pointer("/media_setup_detail/category").and_then(Value::as_str){
+        Some("relay_no_endpoints")=>"relay_no_endpoints",
+        Some("relay_no_ipv4")=>"relay_no_ipv4",
+        Some("relay_invalid_ipv4")=>"relay_invalid_ipv4",
+        Some("relay_missing_token")=>"relay_missing_token",
+        Some("relay_missing_integrity_key")=>"relay_missing_integrity_key",
+        Some("relay_unsupported_integrity_tag")=>"relay_unsupported_integrity_tag",
+        Some("media_invalid_call_key")=>"media_invalid_call_key",
+        Some("offer_ack_connection_dropped")=>"offer_ack_connection_dropped",
+        Some("connection_changed")=>"connection_changed",
+        Some("relay_transport_connect_failed")=>"relay_transport_connect_failed",
+        Some("relay_transport_unavailable")=>"relay_transport_unavailable",
+        Some("media_codec_unavailable")=>"media_codec_unavailable",
+        Some("media_invalid_audio_format")=>"media_invalid_audio_format",
+        Some("media_backend_not_configured")=>"media_backend_not_configured",
+        Some("offer_rejected")=>"offer_rejected",
+        Some("offer_ack_missing_relay")=>"offer_ack_missing_relay",
+        Some("offer_ack_timeout")=>"offer_ack_timeout",
+        Some("connection_dropped")=>"connection_dropped",
+        Some("setup_cancelled_unconfirmed")=>"setup_cancelled_unconfirmed",
+        _=>"media_backend_failure"
+    }
+}
+fn voice_failure_category(rows:&[crate::store::CallRecord],mut diagnostic:impl FnMut(&str)->Option<Value>)->&'static str{
+    for row in rows.iter().filter(|r|r.direction=="outbound"&&r.ended_ms.is_some()){
+        if row.media_connected!=0{return "recovered"}
+        if let Some(detail)=diagnostic(&row.call_id){
+            if voice_media_failure(&detail){return voice_media_category(&detail)}
+        }
+    }
+    "unconfirmed"
+}
 fn voice_failure_observed(rows:&[crate::store::CallRecord],mut diagnostic:impl FnMut(&str)->Option<Value>)->Option<bool>{
     for row in rows.iter().filter(|r|r.direction=="outbound"&&r.ended_ms.is_some()){
         if row.media_connected!=0{return Some(false)}
         let detail=diagnostic(&row.call_id);
-        if detail.as_ref().and_then(|v|v.pointer("/event_counts/media_setup_failed")).and_then(Value::as_u64).unwrap_or(0)>0{return Some(true)}
+        if detail.as_ref().is_some_and(voice_media_failure){return Some(true)}
         // A refusal, unanswered call or missing event stream is not proof of either recovery or media failure.
     }
     None
@@ -525,11 +567,13 @@ pub(crate) async fn monitor(s:Arc<crate::App>){
     loop{
         s.guardian.begin("runtime");
         let store=s.store.clone();
-        let (queue,prior,voice_failed)=tokio::task::spawn_blocking(move||{
+        let (queue,prior,voice_failed,voice_category)=tokio::task::spawn_blocking(move||{
             let prior=if restored{None}else{restore_functional(&store).ok()};
-            let voice=store.calls(None,100).ok().and_then(|rows|voice_failure_observed(&rows,|id|store.dash_setting(&format!("voice_signaling:{id}")).ok()));
-            (store.queue_status().ok(),prior,voice)
-        }).await.unwrap_or((None,None,None));
+            let calls=store.calls(None,100).ok();
+            let voice=calls.as_ref().and_then(|rows|voice_failure_observed(rows,|id|store.dash_setting(&format!("voice_signaling:{id}")).ok()));
+            let category=if voice==Some(true){calls.as_ref().map(|rows|voice_failure_category(rows,|id|store.dash_setting(&format!("voice_signaling:{id}")).ok())).unwrap_or("unconfirmed")}else{"not_failed"};
+            (store.queue_status().ok(),prior,voice,category)
+        }).await.unwrap_or((None,None,None,"unavailable"));
         if let Some(prior)=prior{functional=prior;restored=true;}
         let connected=s.connected.load(Ordering::Acquire);
         let client_running=s.client_running.load(Ordering::Acquire);
@@ -647,7 +691,7 @@ pub(crate) async fn monitor(s:Arc<crate::App>){
                 "connected":connected,"client_running":client_running,"autopilot_expected":expected,
                 "autopilot_worker_running":worker,"live_gate_ready":ready,
                 "ingest_errors":s.ingest_errors.load(Ordering::Relaxed),"queue":queue,
-                "goal_repair":goal_repair,"queue_repair":queue_repair,"log_health":log_health,"extension_health":extension_health,"integration_health":integration_health,"efficiency":efficiency,"calendar_adapters":calendar_adapters,"external_recovery_point":external_point,"voice_recovery_probe":voice_probe,"outbound_voice_failure_observed":voice_failed,"provider_probe_performed":probe["verified"]==true,"provider_probe":probe,"provider_circuits":circuits,"resources":resources,"catalog_cache":s.store.2.status(),"maintenance_deferred":!s.guardian.maintenance_allowed(),"external_writes_performed":false,"writes_performed":false,"local_repair_actions_reported":true});
+                "goal_repair":goal_repair,"queue_repair":queue_repair,"log_health":log_health,"extension_health":extension_health,"integration_health":integration_health,"efficiency":efficiency,"calendar_adapters":calendar_adapters,"external_recovery_point":external_point,"voice_recovery_probe":voice_probe,"outbound_voice_failure_observed":voice_failed,"outbound_voice_failure_category":voice_category,"provider_probe_performed":probe["verified"]==true,"provider_probe":probe,"provider_circuits":circuits,"resources":resources,"catalog_cache":s.store.2.status(),"maintenance_deferred":!s.guardian.maintenance_allowed(),"external_writes_performed":false,"writes_performed":false,"local_repair_actions_reported":true});
         }
         let delay=s.guardian.finish("runtime",outcome);
         crate::ops_log::emit("guardian","runtime_check",if outcome==Outcome::Healthy{"healthy"}else if outcome==Outcome::Skipped{"skipped"}else{"failed"},faults.len() as u64,0);
@@ -862,6 +906,17 @@ mod functional_tests{
         assert_eq!(voice_failure_observed(&history,fail),Some(true));
         assert_eq!(voice_failure_observed(&[row("in","inbound",1,true),row("ringing","outbound",0,false)],|_|None),None);
         assert_eq!(voice_failure_observed(&[row("new","outbound",1,true),row("failed","outbound",0,true)],fail),Some(false));
+    }
+    #[test]fn relay_failures_are_detected_but_untrusted_upstream_text_is_redacted(){
+        let relay=json!({"event_counts":{"relay_allocate_timeout":1}});
+        assert!(voice_media_failure(&relay));
+        assert_eq!(voice_media_category(&relay),"relay_allocate_timeout");
+        let generic=json!({"event_counts":{"media_setup_failed":1},"media_setup_detail":{"category":"private_untrusted_error"}});
+        assert_eq!(voice_media_category(&generic),"media_backend_failure");
+        let rows=[row("relay","outbound",0,true)];
+        assert_eq!(voice_failure_category(&rows,|_|Some(relay.clone())),"relay_allocate_timeout");
+        assert_eq!(voice_failure_observed(&rows,|_|Some(relay.clone())),Some(true));
+        assert_eq!(voice_failure_observed(&rows,|_|Some(json!({"event_counts":{"relay_allocated":1}}))),None);
     }
     #[test]fn synthetic_probe_is_rate_limited_and_fresh_provider_evidence_prevents_reprobe(){
         let now=100000;
