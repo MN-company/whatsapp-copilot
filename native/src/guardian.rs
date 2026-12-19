@@ -152,7 +152,7 @@ impl Guardian {
                 if outcome==Outcome::Healthy{if let Some(seconds)=healthy_delay{worker.next_secs=seconds.clamp(if name=="memory_backfill"{1}else{15},worker.spec.normal_secs);}}
                 next = worker.next_secs;
                 if outcome == Outcome::Healthy && was_failed {crate::ops_log::emit("guardian",name,"recovered",1,elapsed);}
-                if outcome == Outcome::Failed {
+                if outcome == Outcome::Failed && (worker.failures==1 || worker.failures.is_power_of_two()) {
                     crate::ops_log::emit("guardian",name,"failed",worker.failures as u64,elapsed);
                 }
             }
