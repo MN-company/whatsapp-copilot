@@ -49,6 +49,8 @@ pub(crate) fn external_health(root:&Path,now:chrono::DateTime<chrono::Utc>)->Val
     let remaining=external_remaining(&v,now);
     json!({"state":if v["external_configured"]!=true{"not_configured"}else if remaining.is_some(){"fresh"}else{"stale_or_unverified"},"age_seconds":age,"target_seconds":external_interval_secs(),"remaining_seconds":remaining,"local_proof_only":true})
 }
+// Start refresh ten minutes before the recovery-point deadline, without relaxing verification.
+fn external_refresh_delay(remaining:u64)->u64{remaining.saturating_sub(600).max(15)}
 pub async fn scheduled(root:std::path::PathBuf,guardian:std::sync::Arc<crate::guardian::Guardian>){
     use crate::guardian::Outcome;
     use std::time::{Duration,Instant};
@@ -72,12 +74,15 @@ pub async fn scheduled(root:std::path::PathBuf,guardian:std::sync::Arc<crate::gu
             let remaining=external_remaining(&config,chrono::Utc::now());
             let outcome=if config["external_configured"]!=true || !local_ok {
                 Outcome::Skipped
-            } else if remaining.is_some() || crate::external_backup::sync(&root).await.is_ok() {
+            } else if remaining.is_some_and(|n|n>600) || crate::external_backup::sync(&root).await.is_ok() {
                 Outcome::Healthy
             } else {
                 Outcome::Failed
             };
-            let next_check=if outcome==Outcome::Healthy{Some(remaining.unwrap_or(external_interval_secs() as u64))}else{None};
+            let next_check=if outcome==Outcome::Healthy{
+                let mut refreshed=json!({});crate::external_backup::decorate(&root,&mut refreshed);
+                Some(external_refresh_delay(external_remaining(&refreshed,chrono::Utc::now()).unwrap_or(0)))
+            }else{None};
             let retry=guardian.finish_with_delay("backup_external",outcome,next_check);
             next_external=Instant::now()+if !local_ok{delay}else{retry};
         }
@@ -220,3 +225,5 @@ mod manifest_input_tests{
  let fresh=json!({"off_volume":true,"external_restore_tested":true,"external_active_key_verified":true,"external_created_at":(now-chrono::Duration::minutes(30)).to_rfc3339()});
  assert_eq!(external_remaining_with_interval(&fresh,now,7200),Some(5400));
 }}
+
+#[cfg(test)]mod refresh_margin_tests{use super::*;#[test]fn refresh_precedes_expiry(){assert_eq!(external_refresh_delay(7200),6600);assert_eq!(external_refresh_delay(601),15);assert_eq!(external_refresh_delay(0),15);}}
