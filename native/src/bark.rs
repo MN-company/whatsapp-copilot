@@ -44,7 +44,7 @@ fn auto_notice(name:&str,state:&str,reason:&str,media:&str,incoming:&str,reply:&
             if state=="accepted"{
                 body=format!("Risposta: «{excerpt}». WhatsApp ha accettato l’invio; consegna non verificata.");
             }else if state=="draft_ready"{
-                body=format!("Bozza: «{excerpt}». Non inviata.");
+                body=format!("Bozza: «{excerpt}»; non ancora inviata.");
             }else{
                 body.push_str(&format!(" | Proposta: {excerpt}"));
             }
@@ -135,7 +135,7 @@ impl Store{
         let n=match e.kind.as_str(){
             "bark_guardian"=>{
                 let component=match e.record_id.as_str(){
-                    "runtime"=>"Runtime Bea","group_directory"=>"Directory gruppi","backup_local"=>"Backup locale","backup_external"=>"Backup esterno","icloud_contacts"=>"Rubrica iCloud","calendar_availability"=>"Calendario iCloud","memory_backfill"=>"Memoria storica","memory_consolidation"=>"Consolidamento memorie","semantic_index"=>"Indice semantico","style_training"=>"Profilo di scrittura","adaptive_feedback"=>"Apprendimento","learning_queue"=>"Coda apprendimento","functional:autopilot_job_errors"=>"Errori Autopilot","functional:autopilot_jobs_dropped"=>"Job Autopilot persi","functional:autopilot_queue_expired"=>"Scadenze coda Autopilot",_=>return Ok(None)
+                    "runtime"=>"Runtime Bea","goal_repair"=>"Riparazione obiettivi","queue_repair"=>"Riparazione coda","goal_dispatch"=>"Esecuzione obiettivi","extension_registry"=>"Registro estensioni","integration_registry"=>"Integrazioni","efficiency"=>"Prestazioni","operational_log"=>"Registro operativo","calendar_adapter_health"=>"Adattatore calendario","external_recovery_point"=>"Ripristino esterno","proactive_shadow"=>"Suggerimenti proattivi","group_directory"=>"Directory gruppi","backup_local"=>"Backup locale","backup_external"=>"Backup esterno","icloud_contacts"=>"Rubrica iCloud","calendar_availability"=>"Calendario iCloud","memory_backfill"=>"Memoria storica","memory_consolidation"=>"Consolidamento memorie","semantic_index"=>"Indice semantico","style_training"=>"Profilo di scrittura","adaptive_feedback"=>"Apprendimento","learning_queue"=>"Coda apprendimento","functional:autopilot_job_errors"=>"Errori Autopilot","functional:autopilot_jobs_dropped"=>"Job Autopilot persi","functional:autopilot_queue_expired"=>"Scadenze coda Autopilot",_=>return Ok(None)
                 };
                 match e.state.as_str(){
                     "attention"=>Notice{kind:"Guardian",title:"Anomalia rilevata",subtitle:component.into(),body:"Guardian sta verificando o tentando il recupero. Apri Bea per lo stato effettivo.".into(),route:"today",urgent:true},
@@ -272,6 +272,30 @@ pub async fn run(s:Arc<App>){
     let review=auto_notice("Contatto","needs_owner","review_support_unverified","","richiesta verificabile","bozza",true).payload("fixture_key");
     assert!(review["body"].as_str().unwrap().contains("Risposta non sufficientemente verificata"));
     assert!(review["body"].as_str().unwrap().contains("richiesta verificabile"));
+ }
+ #[test]fn v20_guardian_alerts_are_not_silently_discarded(){
+    let st=Store::open(std::path::Path::new(":memory:")).unwrap();
+    for (component,label) in [
+        ("goal_repair","Riparazione obiettivi"),
+        ("queue_repair","Riparazione coda"),
+        ("goal_dispatch","Esecuzione obiettivi"),
+        ("extension_registry","Registro estensioni"),
+        ("integration_registry","Integrazioni"),
+        ("efficiency","Prestazioni"),
+        ("operational_log","Registro operativo"),
+        ("calendar_adapter_health","Adattatore calendario"),
+        ("external_recovery_point","Ripristino esterno"),
+        ("proactive_shadow","Suggerimenti proattivi"),
+    ]{
+        let event=Event{seq:1,kind:"bark_guardian".into(),record_id:component.into(),state:"attention".into()};
+        let notice=st.bark_notice(&event,false).unwrap().expect("Guardian incident must reach owner");
+        let p=notice.payload("fixture_key");
+        assert_eq!(p["subtitle"],label);
+        assert_eq!(p["level"],"timeSensitive");
+        assert!(!p["body"].as_str().unwrap().contains('@'));
+    }
+    let unknown=Event{seq:2,kind:"bark_guardian".into(),record_id:"unregistered".into(),state:"attention".into()};
+    assert!(st.bark_notice(&unknown,false).unwrap().is_none());
  }
  #[test]fn technical_failure_never_claims_delivery(){
     let v=auto_notice("Test","failed_no_retry","provider_timeout","video","","",false).payload("fixture_key");assert!(v["body"].as_str().unwrap().contains("Gemini non ha risposto"));assert!(!v["title"].as_str().unwrap().contains("accettata"));
