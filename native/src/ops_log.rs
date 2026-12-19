@@ -10,7 +10,7 @@ static COMMITTED_NEXT:AtomicU64=AtomicU64::new(0);
 static FLUSH_LOCK:Mutex<()>=Mutex::new(());
 static INSTANCE:LazyLock<String>=LazyLock::new(||format!("{:016x}",rand::random::<u64>()));
 pub(crate) fn emit(component:&'static str,event:&'static str,code:&'static str,n:u64,elapsed_ms:u64){
- let severity=if matches!(code,"failed"|"unknown_no_retry"|"unavailable"|"provider_error"|"provider_timeout"){ "warn" }else{"info"};
+ let severity=if matches!(code,"failed"|"failed_no_retry"|"unknown_no_retry"|"blocked_before_dispatch"|"unavailable"|"provider_error"|"provider_timeout"|"provider_invalid_json"|"provider_invalid_decision"){ "warn" }else{"info"};
  let Ok(mut rows)=RECENT.lock()else{OUTPUT_ERRORS.fetch_add(1,Ordering::Relaxed);return};
  let row=json!({"schema":"bea.ops.v1","instance":INSTANCE.as_str(),"level":severity,"at":chrono::Utc::now().to_rfc3339(),"seq":SEQ.fetch_add(1,Ordering::Relaxed),"component":component,"event":event,"code":code,"count":n,"elapsed_ms":elapsed_ms,"version":env!("CARGO_PKG_VERSION")});
  if rows.len()>=CAPACITY{rows.pop_front();}rows.push_back(row.clone());drop(rows);
