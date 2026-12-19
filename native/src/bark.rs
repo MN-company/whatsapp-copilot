@@ -37,8 +37,23 @@ fn auto_notice(name:&str,state:&str,reason:&str,media:&str,incoming:&str,reply:&
     };
     let mut body=body;
     if previews{
-        if !incoming.trim().is_empty(){body.push_str(&format!(" | Ricevuto: {}",clip(incoming,120)));}
-        if !reply.trim().is_empty(){body.push_str(&format!(" | {}: {}",if state=="accepted"{"Azione accettata"}else{"Proposta"},clip(reply,140)));}
+        // Make the outcome intelligible on the lock screen; never imply delivery
+        // from the provider's acceptance receipt. Previews remain owner-controlled.
+        if !reply.trim().is_empty(){
+            let excerpt=clip(reply,140);
+            if state=="accepted"{
+                body=format!("Risposta: «{excerpt}». WhatsApp ha accettato l’invio; consegna non verificata.");
+            }else if state=="draft_ready"{
+                body=format!("Bozza: «{excerpt}». Non inviata.");
+            }else{
+                body.push_str(&format!(" | Proposta: {excerpt}"));
+            }
+        }
+        // The incoming message adds context when the owner must decide;
+        // repeating it on every successful send makes routine alerts noisy.
+        if !incoming.trim().is_empty()&&matches!(state,"draft_ready"|"needs_owner"){
+            body.push_str(&format!(" | Ricevuto: {}",clip(incoming,120)));
+        }
     }
     Notice{kind,title,subtitle:name.into(),body,route:"today",urgent:false}
 }
@@ -245,6 +260,18 @@ pub async fn run(s:Arc<App>){
     let events=st.bark_events(before).unwrap();assert_eq!(events.len(),1);
     let p=st.bark_notice(&events[0],true).unwrap().unwrap().payload("fixture_key");assert_eq!(p["subtitle"],"Primo");assert!(p["body"].as_str().unwrap().contains("prima risposta"));assert!(!p["body"].as_str().unwrap().contains("seconda risposta"));
     assert!(st.bark_events(events[0].seq).unwrap().is_empty());
+ }
+ #[test]fn successful_send_prioritizes_useful_reply_and_never_claims_delivery(){
+    let n=auto_notice("Contatto","accepted","","","messaggio sensibile","Va bene, ci vediamo alle 19",true).payload("fixture_key");
+    let b=n["body"].as_str().unwrap();
+    assert!(b.starts_with("Risposta: «Va bene, ci vediamo alle 19»"));
+    assert!(b.contains("consegna non verificata"));
+    assert!(!b.contains("messaggio sensibile"));
+    let hidden=auto_notice("Contatto","accepted","","","messaggio sensibile","risposta sensibile",false).payload("fixture_key");
+    assert!(!hidden["body"].as_str().unwrap().contains("sensibile"));
+    let review=auto_notice("Contatto","needs_owner","review_support_unverified","","richiesta verificabile","bozza",true).payload("fixture_key");
+    assert!(review["body"].as_str().unwrap().contains("Risposta non sufficientemente verificata"));
+    assert!(review["body"].as_str().unwrap().contains("richiesta verificabile"));
  }
  #[test]fn technical_failure_never_claims_delivery(){
     let v=auto_notice("Test","failed_no_retry","provider_timeout","video","","",false).payload("fixture_key");assert!(v["body"].as_str().unwrap().contains("Gemini non ha risposto"));assert!(!v["title"].as_str().unwrap().contains("accettata"));
