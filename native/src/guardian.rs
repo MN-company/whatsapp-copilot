@@ -475,6 +475,10 @@ async fn active_provider_recovery(s:&crate::App,queue:Option<&Value>,pressure:u8
 }
 // Historical inbound success cannot hide the latest outbound failure.
 // Count only actual ended outbound attempts; do not treat ringing as failure.
+// Guardian only emits repeat runtime summaries on transitions or the hourly heartbeat.
+fn runtime_log_due(current:&[&str],previous:&[&str],elapsed:Option<Duration>)->bool{
+    current.len()!=previous.len()||current.iter().any(|f|!previous.contains(f))||elapsed.is_none_or(|d|d>=Duration::from_secs(3600))
+}
 fn voice_media_failure(detail:&Value)->bool{
     ["media_setup_failed","relay_allocate_failed","relay_allocate_timeout","relay_reconnect_timeout","audio_format_mismatch"].iter()
         .any(|k|detail["event_counts"][*k].as_u64().unwrap_or(0)>0)
@@ -562,6 +566,8 @@ pub(crate) async fn monitor(s:Arc<crate::App>){
     let mut functional=FunctionalHealth::default();
     let mut last_advice_faults=Vec::<&str>::new();
     let mut last_log_output_errors=0u64;
+    let mut last_runtime_log_faults=Vec::<&str>::new();
+    let mut last_runtime_log_at:Option<Instant>=None;
     let mut decision_advice=Value::Null;
     let mut advice_at:Option<Instant>=None;
     loop{
@@ -694,7 +700,10 @@ pub(crate) async fn monitor(s:Arc<crate::App>){
                 "goal_repair":goal_repair,"queue_repair":queue_repair,"log_health":log_health,"extension_health":extension_health,"integration_health":integration_health,"efficiency":efficiency,"calendar_adapters":calendar_adapters,"external_recovery_point":external_point,"voice_recovery_probe":voice_probe,"outbound_voice_failure_observed":voice_failed,"outbound_voice_failure_category":voice_category,"provider_probe_performed":probe["verified"]==true,"provider_probe":probe,"provider_circuits":circuits,"resources":resources,"catalog_cache":s.store.2.status(),"maintenance_deferred":!s.guardian.maintenance_allowed(),"external_writes_performed":false,"writes_performed":false,"local_repair_actions_reported":true});
         }
         let delay=s.guardian.finish("runtime",outcome);
-        crate::ops_log::emit("guardian","runtime_check",if outcome==Outcome::Healthy{"healthy"}else if outcome==Outcome::Skipped{"skipped"}else{"failed"},faults.len() as u64,0);
+        if runtime_log_due(&faults,&last_runtime_log_faults,last_runtime_log_at.map(|t|t.elapsed())){
+            crate::ops_log::emit("guardian","runtime_check",if outcome==Outcome::Healthy{"healthy"}else if outcome==Outcome::Skipped{"skipped"}else{"failed"},faults.len() as u64,0);
+            last_runtime_log_faults=faults.clone();last_runtime_log_at=Some(Instant::now());
+        }
         let status=s.guardian.status();
         let mut states=incident_states(&status);
         states.extend(functional_incident_states(&status));
@@ -895,6 +904,14 @@ mod functional_tests{
 #[cfg(test)]mod guardian_outbox_tests{use super::*;
 #[test]fn incident_and_recovery_emit_once_without_skipped_clear(){let st=crate::store::Store::open(std::path::Path::new(":memory:")).unwrap();let mut states=BTreeMap::from([("calendar_availability".to_owned(),"healthy".to_owned())]);journal(&st,&states).unwrap();states.insert("calendar_availability".into(),"attention".into());journal(&st,&states).unwrap();journal(&st,&states).unwrap();states.insert("calendar_availability".into(),"not_applicable".into());journal(&st,&states).unwrap();states.insert("calendar_availability".into(),"healthy".into());journal(&st,&states).unwrap();journal(&st,&states).unwrap();let mut c=st.read().unwrap();#[derive(QueryableByName)]struct Out{#[diesel(sql_type=Text)]state:String}let rows=sql_query("SELECT state FROM activity WHERE kind='bark_guardian' ORDER BY seq").load::<Out>(&mut *c).unwrap();assert_eq!(rows.iter().map(|r|r.state.as_str()).collect::<Vec<_>>(),vec!["attention","healthy"]);}}
 
+#[cfg(test)]mod runtime_log_rate_tests{use super::*;
+#[test]fn runtime_flood_is_suppressed_but_recovery_and_new_faults_are_logged(){
+ assert!(runtime_log_due(&[],&[],None));
+ assert!(!runtime_log_due(&["outbound_voice_media_failed"],&["outbound_voice_media_failed"],Some(Duration::from_secs(3599))));
+ assert!(runtime_log_due(&["outbound_voice_media_failed"],&["outbound_voice_media_failed"],Some(Duration::from_secs(3600))));
+ assert!(runtime_log_due(&[],&["outbound_voice_media_failed"],Some(Duration::from_secs(1))));
+ assert!(runtime_log_due(&["external_backup_stale_or_unverified"],&["outbound_voice_media_failed"],Some(Duration::from_secs(1))));
+}}
 #[cfg(test)]mod voice_recovery_tests{
     use super::*;
     fn row(id:&str,direction:&str,media:i32,ended:bool)->crate::store::CallRecord{
