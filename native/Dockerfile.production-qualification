@@ -25,6 +25,8 @@ RUN bash scripts/qualify_v15_api.sh contracts && printf '%s\n' 'Contract qualifi
 # documentation or scanner output. All existing Cargo gates remain mandatory.
 FROM rust:1.100.0-bookworm AS synthetic
 RUN apt-get update && apt-get install -y --no-install-recommends libopus-dev libssl-dev libsqlite3-dev pkg-config cmake clang python3 ca-certificates curl && rm -rf /var/lib/apt/lists/*
+# Keep all tests while preventing concurrent compiler overload on the qualification builder.
+ENV CARGO_BUILD_JOBS=1 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_TERM_COLOR=never
 WORKDIR /src
 COPY native/Cargo.toml native/Cargo.lock native/mcp-catalog.json native/compat-catalog-names.json native/migration-ledger.json native/openapi-v1.json ./native/
 COPY native/src/ ./native/src/
@@ -41,7 +43,7 @@ RUN --mount=type=cache,id=bea-v20-public-cargo-registry,target=/usr/local/cargo/
 # Reuse the already-tested toolchain and source; no concurrent Rust compilation stages.
 FROM synthetic AS build
 WORKDIR /src/native
-ENV CARGO_TARGET_DIR=/src/native/target CARGO_BUILD_JOBS=2 CARGO_TERM_COLOR=never CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_RELEASE_DEBUG=0
+ENV CARGO_TARGET_DIR=/src/native/target CARGO_BUILD_JOBS=1 CARGO_TERM_COLOR=never CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_RELEASE_DEBUG=0
 RUN --mount=type=cache,id=bea-v20-public-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=bea-v20-public-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=bea-v20-public-native-target,target=/src/native/target,sharing=locked \
