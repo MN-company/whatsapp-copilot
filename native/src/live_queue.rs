@@ -12,6 +12,8 @@ fn quiet_delay(text:&str,count:i64,media:&str)->i64{if !media.is_empty()||count!
 pub const FRESH_MS:i64=300_000;
 // Rolling, per-chat handover. Never mutate the owner's permanent automation policy.
 pub const OWNER_QUIET_MS:i64=180_000;
+// Passive reads get a bounded pause; an actual owner message retains the full handover.
+const OWNER_READ_QUIET_MS:i64=90_000;
 fn now()->i64{chrono::Utc::now().timestamp_millis()}
 #[derive(QueryableByName)]struct Entry{#[diesel(sql_type=Text)]chat:String,#[diesel(sql_type=Text)]id:String,#[diesel(sql_type=BigInt)]timestamp_ms:i64,#[diesel(sql_type=BigInt)]queued_ms:i64}
 #[derive(QueryableByName)]struct Count{#[diesel(sql_type=BigInt)]n:i64}
@@ -22,10 +24,11 @@ fn decision(c:&mut SqliteConnection,chat:&str,id:&str,state:&str,reason:&str,t:i
 pub(crate) fn owner_hold_until(c:&mut SqliteConnection,chat:&str,t:i64)->Result<i64>{
     // Own-message echoes may precede the dispatch receipt. Until provenance is
     // resolved we err on the side of waiting, never replying over the owner.
-    let row=sql_query("SELECT COALESCE(MAX(x.ms),0) AS until_ms FROM (SELECT id,observed_ms AS ms FROM live_owner_activity WHERE chat=? AND observed_ms>? UNION ALL SELECT id,CASE WHEN CAST(timestamp AS INTEGER)<100000000000 THEN CAST(timestamp AS INTEGER)*1000 ELSE CAST(timestamp AS INTEGER) END AS ms FROM messages WHERE chat=? AND own=1 AND CAST(timestamp AS INTEGER)>=?) x WHERE x.ms>? AND x.ms<=? AND NOT EXISTS(SELECT 1 FROM dispatch d WHERE d.remote_id=x.id AND d.request_id LIKE 'auto-%' AND d.remote_id<>'') AND NOT EXISTS(SELECT 1 FROM auto_reply_events e WHERE e.chat=? AND e.remote=x.id AND e.remote<>'')")
+    let row=sql_query("SELECT COALESCE(MAX(MIN(x.ms,?) + CASE WHEN x.id LIKE 'owner-read-%' THEN ? ELSE ? END),0) AS until_ms FROM (SELECT id,observed_ms AS ms FROM live_owner_activity WHERE chat=? AND observed_ms>? UNION ALL SELECT id,CASE WHEN CAST(timestamp AS INTEGER)<100000000000 THEN CAST(timestamp AS INTEGER)*1000 ELSE CAST(timestamp AS INTEGER) END AS ms FROM messages WHERE chat=? AND own=1 AND CAST(timestamp AS INTEGER)>=?) x WHERE x.ms>? AND x.ms<=? AND NOT EXISTS(SELECT 1 FROM dispatch d WHERE d.remote_id=x.id AND d.request_id LIKE 'auto-%' AND d.remote_id<>'') AND NOT EXISTS(SELECT 1 FROM auto_reply_events e WHERE e.chat=? AND e.remote=x.id AND e.remote<>'')")
+        .bind::<BigInt,_>(t).bind::<BigInt,_>(OWNER_READ_QUIET_MS).bind::<BigInt,_>(OWNER_QUIET_MS)
         .bind::<Text,_>(chat).bind::<BigInt,_>(t-OWNER_QUIET_MS).bind::<Text,_>(chat).bind::<BigInt,_>((t-OWNER_QUIET_MS)/1000).bind::<BigInt,_>(t-OWNER_QUIET_MS).bind::<BigInt,_>(t+5000).bind::<Text,_>(chat).get_result::<Hold>(c)?;
     let explicit=sql_query("SELECT COALESCE(MAX(until_ms),0) AS until_ms FROM v18_command_hold WHERE chat=? AND until_ms>?").bind::<Text,_>(chat).bind::<BigInt,_>(t).get_result::<Hold>(c)?.until_ms;
-    Ok(explicit.max(if row.until_ms==0{0}else{row.until_ms.min(t)+OWNER_QUIET_MS}))
+    Ok(explicit.max(if row.until_ms>t{row.until_ms}else{0}))
 }
 pub fn init(c:&mut SqliteConnection)->Result<()>{
     sql_query("CREATE TABLE IF NOT EXISTS v18_command_hold(chat TEXT PRIMARY KEY,until_ms INTEGER NOT NULL)").execute(c)?;
@@ -196,7 +199,7 @@ impl Store{
         let latest_min=sql_query("SELECT COALESCE(MIN(latest),0) AS n FROM (SELECT MAX(timestamp_ms) AS latest FROM live_jobs WHERE state='queued' GROUP BY chat)").get_result::<Count>(&mut *c)?.n;
         let risk=sql_query("SELECT COUNT(*) AS n FROM (SELECT MAX(timestamp_ms) AS latest FROM live_jobs WHERE state='queued' GROUP BY chat) WHERE latest<=?").bind::<BigInt,_>(t-FRESH_MS*4/5).get_result::<Count>(&mut *c)?.n;
         let oldest=if latest_min>0{Some(t.saturating_sub(latest_min).max(0))}else{None};
-        Ok(json!({"pending":n,"claimed":active,"expired_total":expired,"expired_last_hour":expired_hour,"expired_last_24h":expired_day,"successful_terminal_total":success,"latest_input_oldest_age_ms":oldest,"chats_near_deadline":risk,"deadline_warning_ms":FRESH_MS*4/5,"debounce_ms":DEBOUNCE_MS,"adaptive_debounce":adaptive_enabled(),"adaptive_question_ms":5000,"freshness_ms":FRESH_MS,"owner_quiet_ms":OWNER_QUIET_MS,"persistent":true}))
+        Ok(json!({"pending":n,"claimed":active,"expired_total":expired,"expired_last_hour":expired_hour,"expired_last_24h":expired_day,"successful_terminal_total":success,"latest_input_oldest_age_ms":oldest,"chats_near_deadline":risk,"deadline_warning_ms":FRESH_MS*4/5,"debounce_ms":DEBOUNCE_MS,"adaptive_debounce":adaptive_enabled(),"adaptive_question_ms":5000,"freshness_ms":FRESH_MS,"owner_quiet_ms":OWNER_QUIET_MS,"owner_read_quiet_ms":OWNER_READ_QUIET_MS,"persistent":true}))
     }
 }
 #[cfg(test)]mod tests{use super::*;#[test]fn queue_is_durable_and_coalesces_without_dispatch(){let st=Store::open(std::path::Path::new(":memory:")).unwrap();let t=now()-1000;let a=Job{chat:"111@lid".into(),id:"a".into(),timestamp_ms:t};let b=Job{chat:a.chat.clone(),id:"b".into(),timestamp_ms:t+1};assert!(st.enqueue_live(&a).unwrap());assert!(!st.enqueue_live(&a).unwrap());assert!(st.enqueue_live(&b).unwrap());assert!(st.queue_claim(&HashSet::new(),1,false).unwrap().is_empty());{let mut c=st.0.lock().unwrap();sql_query("UPDATE live_jobs SET queued_ms=queued_ms-16000").execute(&mut *c).unwrap();}let r=st.queue_claim(&HashSet::new(),1,true).unwrap();assert_eq!(r.len(),1);assert_eq!(r[0].id,"b");assert_eq!(st.reply_events(&a.chat,10).unwrap()["events"][0]["state"],"superseded");st.queue_finish(&b).unwrap();assert_eq!(st.queue_status().unwrap()["pending"],0);}}
@@ -320,6 +323,17 @@ mod resilience_tests {
  }
 }
 
+#[cfg(test)]mod passive_read_handover_tests{use super::*;
+#[test]fn passive_read_resumes_at_ninety_seconds_but_manual_message_keeps_three_minutes(){
+ let st=Store::open(std::path::Path::new(":memory:")).unwrap();let chat="123@lid";let stamp=now();
+ st.observe_owner_read(chat,stamp).unwrap();
+ {let mut c=st.read().unwrap();assert!(owner_hold_until(&mut c,chat,stamp+OWNER_READ_QUIET_MS-1).unwrap()>stamp+OWNER_READ_QUIET_MS-1);
+ assert_eq!(owner_hold_until(&mut c,chat,stamp+OWNER_READ_QUIET_MS+1).unwrap(),0);}
+ st.observe_owner_activity(chat,"manual",stamp).unwrap();
+ {let mut c=st.read().unwrap();assert_eq!(owner_hold_until(&mut c,chat,stamp+OWNER_READ_QUIET_MS+1).unwrap(),stamp+OWNER_QUIET_MS);
+ assert_eq!(owner_hold_until(&mut c,chat,stamp+OWNER_QUIET_MS+1).unwrap(),0);}
+}
+}
 #[cfg(test)]mod owner_handover_tests{
  use super::*;
  #[test]fn owner_activity_is_per_chat_and_expires_and_excludes_ai(){
